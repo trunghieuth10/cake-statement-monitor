@@ -13,6 +13,6 @@
     "test": "node --test tests/run_tests.mjs"
   },
   "devDependencies": {
-    "wrangler": "^3.90.0"
+    "wrangler": "^4.0.0"
   }
 }
