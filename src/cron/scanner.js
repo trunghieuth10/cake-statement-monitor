@@ -7,6 +7,7 @@ import {
   loadRecentTxHashes,
   insertTransactionsBatch,
   updateSourceScanState,
+  updateSourceBackfillState,
   markTransactionsNotifiedByHashes,
   insertScanLog,
 } from '../db/queries.js';
@@ -42,7 +43,6 @@ export async function scanSingleSource(env, source, options = {}) {
       stopOnHashes,
     });
 
-    // Lần đầu sync đánh dấu notified=1 để tránh spam hàng loạt
     const newlyInserted = await insertTransactionsBatch(
       env.DB,
       source.id,
@@ -61,6 +61,13 @@ export async function scanSingleSource(env, source, options = {}) {
       lastError: null,
       clearInitialSync: true,
     });
+
+    if (isInitialSync) {
+      await updateSourceBackfillState(env.DB, source.id, {
+        backfillCursor: statement.nextCursor,
+        backfillDone: !statement.nextCursor,
+      });
+    }
 
     const orderedNewTxs = [...newlyInserted].sort((a, b) => a.txTimestamp - b.txTimestamp);
 
@@ -117,6 +124,7 @@ export async function scanSingleSource(env, source, options = {}) {
       stoppedEarly: statement.stoppedEarly,
       fetchedCount: statement.transactions.length,
       insertedCount: orderedNewTxs.length,
+      hasMoreHistory: isInitialSync ? Boolean(statement.nextCursor) : Number(source.backfill_done) === 0,
     };
   } catch (err) {
     const message = err instanceof Error ? err.message : String(err);
@@ -143,6 +151,52 @@ export async function scanSingleSource(env, source, options = {}) {
   }
 }
 
+/**
+ * Kéo thêm lịch sử cũ từ `backfill_cursor` (mỗi lượt tối đa `maxPages` trang để không chạm limit 50 subrequest).
+ */
+export async function backfillSourceHistory(env, source, { maxPages = 25 } = {}) {
+  if (Number(source.backfill_done) === 1) {
+    return {
+      ok: true,
+      sourceId: source.id,
+      pagesFetched: 0,
+      insertedCount: 0,
+      hasMore: false,
+      backfillDone: true,
+    };
+  }
+
+  const startCursor = source.backfill_cursor || null;
+  const statement = await fetchCakeStatement(source.encoded_id, {
+    maxPages,
+    startCursor,
+  });
+
+  const newlyInserted = await insertTransactionsBatch(
+    env.DB,
+    source.id,
+    source.chat_id,
+    statement.transactions,
+    true // lịch sử cũ đánh dấu đã notified để không spam Telegram
+  );
+
+  const backfillDone = !statement.nextCursor;
+  await updateSourceBackfillState(env.DB, source.id, {
+    backfillCursor: statement.nextCursor,
+    backfillDone,
+  });
+
+  return {
+    ok: true,
+    sourceId: source.id,
+    pagesFetched: statement.pagesFetched,
+    fetchedCount: statement.transactions.length,
+    insertedCount: newlyInserted.length,
+    hasMore: !backfillDone,
+    backfillDone,
+  };
+}
+
 export async function runScheduledScan(env, options = {}) {
   if (!env?.DB) {
     throw new Error('Thiếu D1 binding `env.DB`.');
@@ -162,6 +216,20 @@ export async function runScheduledScan(env, options = {}) {
   for (const source of activeSources) {
     const scanResult = await scanSingleSource(env, source, options);
     results.push(scanResult);
+  }
+
+  // Khi chạy Cron tự động, nếu còn source chưa tải hết lịch sử thì kéo thêm tối đa 10 trang cho 1 source
+  if (sourceId === null && chatId === null) {
+    const pendingBackfill = activeSources.find(
+      (s) => Number(s.backfill_done) === 0 && s.backfill_cursor
+    );
+    if (pendingBackfill) {
+      try {
+        await backfillSourceHistory(env, pendingBackfill, { maxPages: 10 });
+      } catch (err) {
+        console.error('Background backfill error:', err);
+      }
+    }
   }
 
   const succeeded = results.filter((r) => r.ok).length;

@@ -205,10 +205,13 @@ async function fetchInitialHtmlPage(encodedId, timeoutMs) {
   const res = await fetch(url, {
     method: 'GET',
     headers: DEFAULT_HEADERS,
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
   });
 
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`Từ chối redirect (${res.status}) khi tải statement.`);
+  }
   if (!res.ok) {
     throw new Error(`Cake HTML HTTP ${res.status} khi tải statement.`);
   }
@@ -230,10 +233,13 @@ async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
       Origin: CAKE_STATEMENT_ORIGIN,
       Referer: `${CAKE_STATEMENT_ORIGIN}/`,
     },
-    redirect: 'error',
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
   });
 
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error(`Từ chối redirect (${res.status}) từ Cake Gateway.`);
+  }
   if (!res.ok) {
     throw new Error(`Cake Gateway HTTP ${res.status} ở next_page.`);
   }
@@ -261,6 +267,7 @@ export async function fetchCakeStatement(encodedIdOrUrl, options = {}) {
   const {
     maxPages = 5,
     stopOnHashes = null,
+    startCursor = null,
     timeoutMs = 10000,
   } = options;
 
@@ -275,13 +282,13 @@ export async function fetchCakeStatement(encodedIdOrUrl, options = {}) {
   const collected = [];
   const seenInRun = new Set();
   let groupInfo = null;
-  let nextPage = null;
+  let nextPage = startCursor || null;
   let pagesFetched = 0;
   let stoppedEarly = false;
 
   while (pagesFetched < maxPages) {
     const pageData =
-      pagesFetched === 0
+      pagesFetched === 0 && !startCursor
         ? await fetchInitialHtmlPage(encodedId, timeoutMs)
         : await fetchNextGatewayPage(encodedId, nextPage, timeoutMs);
 
@@ -324,6 +331,7 @@ export async function fetchCakeStatement(encodedIdOrUrl, options = {}) {
     transactions: collected,
     pagesFetched,
     stoppedEarly,
+    nextCursor: nextPage || null,
     hasMore: Boolean(nextPage) && !stoppedEarly,
   };
 }

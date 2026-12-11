@@ -6,13 +6,14 @@ import {
   getSourcesByChat,
   updateSourceSettings,
   setAllSourcesActiveForChat,
+  getSourceById,
   deleteCakeSource,
   getPeriodReportStats,
   getDailySeriesForChat,
   searchTransactionsForChat,
   getTransactionsForExport,
 } from './db/queries.js';
-import { runScheduledScan, scanSingleSource } from './cron/scanner.js';
+import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, verifyMagicToken } from './telegram/auth.js';
 import { handleTelegramWebhook, sendNotifyEvent } from './telegram/bot.js';
 import {
@@ -158,6 +159,18 @@ export default {
         if (request.method === 'DELETE') {
           await deleteCakeSource(env.DB, sourceId, auth.chat_id);
           return json({ ok: true });
+        }
+      }
+
+      const backfillMatch = pathname.match(/^\/api\/sources\/(\d+)\/backfill$/);
+      if (backfillMatch && request.method === 'POST') {
+        const source = await getSourceById(env.DB, Number(backfillMatch[1]), auth.chat_id);
+        if (!source) return json({ error: 'Not found' }, 404);
+        try {
+          const res = await backfillSourceHistory(env, source, { maxPages: 25 });
+          return json(res);
+        } catch (err) {
+          return json({ error: err.message }, 500);
         }
       }
 

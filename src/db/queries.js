@@ -351,3 +351,16 @@ export async function getTransactionsForExport(db, chatId, startTs = 0) {
     .all();
   return results || [];
 }
+
+export async function updateSourceBackfillState(db, sourceId, { backfillCursor, backfillDone }) {
+  return await db
+    .prepare(`
+      UPDATE cake_sources
+      SET backfill_cursor = ?,
+          backfill_done = ?,
+          updated_at = unixepoch()
+      WHERE id = ?
+    `)
+    .bind(backfillCursor ?? null, backfillDone ? 1 : 0, Number(sourceId))
+    .run();
+}

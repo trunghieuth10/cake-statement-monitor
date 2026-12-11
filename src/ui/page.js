@@ -349,6 +349,7 @@ export function renderAppHtml(initialContext = {}) {
             <div class="text-xs text-slate-500 mt-1">Số dư: <strong>\${fmtVND(s.balance)}</strong> • Thông báo: \${s.notify_type} (≥ \${fmtVND(s.min_amount)})</div>
           </div>
           <div class="flex items-center gap-2 text-xs">
+            \${Number(s.backfill_done) === 1 ? '<span class="px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-medium">Đã đủ lịch sử</span>' : \`<button onclick="backfillAll(\${s.id})" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 font-medium">Tải đủ lịch sử</button>\`}
             <button onclick="scanOne(\${s.id})" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">Quét</button>
             <button onclick="toggleSource(\${s.id}, \${s.is_active ? 0 : 1})" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">\${s.is_active ? 'Tạm dừng' : 'Bật'}</button>
             <button onclick="deleteSource(\${s.id})" class="px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50">Xóa</button>
@@ -435,6 +436,25 @@ export function renderAppHtml(initialContext = {}) {
         \`;
       }).join('');
     }
+
+    window.backfillAll = async (id) => {
+      let totalInserted = 0;
+      let rounds = 0;
+      try {
+        toast('Bắt đầu tải toàn bộ lịch sử từ Cake...');
+        while (rounds < 30) {
+          rounds++;
+          const res = await api('/api/sources/' + id + '/backfill', { method: 'POST' });
+          totalInserted += Number(res.insertedCount || 0);
+          if (!res.hasMore) {
+            toast('Đã tải xong 100% lịch sử (+' + totalInserted + ' giao dịch mới)!');
+            break;
+          }
+          toast('Đang tải tiếp lịch sử... (+' + totalInserted + ' giao dịch)');
+        }
+        await Promise.all([loadSources(), loadDashboard()]);
+      } catch (e) { toast(e.message, true); }
+    };
 
     window.scanOne = async (id) => {
       try {
