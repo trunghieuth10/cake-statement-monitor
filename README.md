@@ -80,3 +80,5 @@ curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 npm run check
 npm test
 ```
+
+> **Backfill lịch sử:** Hỗ trợ tải đủ 100% giao dịch cũ qua `POST /api/sources/:id/backfill` và nút **Tải đủ lịch sử** trên Web UI.
