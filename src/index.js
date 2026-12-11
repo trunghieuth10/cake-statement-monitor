@@ -7,6 +7,10 @@ import {
   updateSourceSettings,
   setAllSourcesActiveForChat,
   deleteCakeSource,
+  getPeriodReportStats,
+  getDailySeriesForChat,
+  searchTransactionsForChat,
+  getTransactionsForExport,
 } from './db/queries.js';
 import { runScheduledScan, scanSingleSource } from './cron/scanner.js';
 import { extractTokenFromRequest, verifyMagicToken } from './telegram/auth.js';
@@ -39,7 +43,6 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
   const encodedId = extractEncodedId(rawUrlOrId);
   const sourceUrl = `https://statement.cake.vn/view?encoded_id=${encodedId}`;
 
-  // Xác thực link hoạt động trước khi lưu
   const preview = await fetchCakeStatement(encodedId, { maxPages: 1 });
   const g = preview.groupInfo || {};
 
@@ -59,7 +62,6 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
     minAmount: meta.minAmount || 0,
   });
 
-  // Đồng bộ lịch sử ban đầu (không spam từng giao dịch)
   await scanSingleSource(env, source, {
     notifyCallback: (ev) => sendNotifyEvent(env, ev),
     sendInitialSummary: Boolean(meta.sendInitialSummary),
@@ -79,6 +81,10 @@ const botDeps = {
     }),
   setNotificationsPaused: (env, chatId, paused) =>
     setAllSourcesActiveForChat(env.DB, chatId, !paused),
+  getPeriodReport: (env, chatId, startTs) => getPeriodReportStats(env.DB, chatId, startTs),
+  getDailySeries: (env, chatId, startTs) => getDailySeriesForChat(env.DB, chatId, startTs),
+  searchTransactions: (env, chatId, kw, limit) => searchTransactionsForChat(env.DB, chatId, kw, limit),
+  getExportRows: (env, chatId, startTs) => getTransactionsForExport(env.DB, chatId, startTs),
 };
 
 export default {
@@ -86,12 +92,10 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
-    // 1. Telegram Webhook
     if (pathname === '/api/telegram/webhook') {
       return handleTelegramWebhook(request, env, ctx, botDeps);
     }
 
-    // 2. Web UI Root
     if (pathname === '/' && request.method === 'GET') {
       const token = url.searchParams.get('token');
       let initialContext = {};
@@ -112,7 +116,6 @@ export default {
       });
     }
 
-    // 3. Protected API Routes
     if (pathname.startsWith('/api/')) {
       const auth = await authenticateApi(request, env);
       if (!auth) return json({ error: 'Unauthorized' }, 401);

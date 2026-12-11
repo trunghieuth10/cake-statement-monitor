@@ -1,14 +1,15 @@
 {
   "name": "cake-statement-monitor",
-  "version": "1.0.0",
+  "version": "1.1.0",
   "private": true,
   "type": "module",
   "scripts": {
     "dev": "wrangler dev",
     "dev:cron": "wrangler dev --test-scheduled",
     "deploy": "wrangler deploy",
-    "db:init:local": "wrangler d1 execute cake_monitor_db --local --file=./schema.sql",
-    "db:init:remote": "wrangler d1 execute cake_monitor_db --remote --file=./schema.sql",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "check": "for f in src/*.js src/*/*.js; do node --check \"$f\"; done",
     "test": "node --test tests/run_tests.mjs"
   },
   "devDependencies": {

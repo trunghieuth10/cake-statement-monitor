@@ -286,3 +286,68 @@ export async function insertScanLog(db, {
     .bind(Number(sourceId), status, newTxCount, durationMs, errorMessage)
     .run();
 }
+
+export async function getPeriodReportStats(db, chatId, startTs) {
+  return await db
+    .prepare(`
+      SELECT
+        COALESCE(SUM(CASE WHEN tx_type = 'income' THEN amount ELSE 0 END), 0) AS total_income,
+        COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN ABS(amount) ELSE 0 END), 0) AS total_expense,
+        COALESCE(SUM(CASE WHEN tx_type = 'income' THEN 1 ELSE 0 END), 0) AS income_count,
+        COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
+        COUNT(*) AS tx_count
+      FROM transactions
+      WHERE chat_id = ? AND tx_timestamp >= ?
+    `)
+    .bind(String(chatId), Number(startTs))
+    .first();
+}
+
+export async function getDailySeriesForChat(db, chatId, startTs) {
+  const { results } = await db
+    .prepare(`
+      SELECT
+        strftime('%Y-%m-%d', tx_timestamp, 'unixepoch', '+7 hours') AS date,
+        COALESCE(SUM(CASE WHEN tx_type = 'income' THEN amount ELSE 0 END), 0) AS income,
+        COALESCE(SUM(CASE WHEN tx_type = 'expense' THEN ABS(amount) ELSE 0 END), 0) AS expense
+      FROM transactions
+      WHERE chat_id = ? AND tx_timestamp >= ?
+      GROUP BY date
+      ORDER BY date ASC
+    `)
+    .bind(String(chatId), Number(startTs))
+    .all();
+  return results || [];
+}
+
+export async function searchTransactionsForChat(db, chatId, keyword, limit = 10) {
+  const pattern = `%${String(keyword || '').trim().toLowerCase()}%`;
+  const { results } = await db
+    .prepare(`
+      SELECT t.*, s.alias_name AS source_name
+      FROM transactions t
+      LEFT JOIN cake_sources s ON s.id = t.source_id
+      WHERE t.chat_id = ?
+        AND (LOWER(COALESCE(t.description, '')) LIKE ? OR LOWER(COALESCE(t.detail, '')) LIKE ?)
+      ORDER BY t.tx_timestamp DESC, t.id DESC
+      LIMIT ?
+    `)
+    .bind(String(chatId), pattern, pattern, limit)
+    .all();
+  return results || [];
+}
+
+export async function getTransactionsForExport(db, chatId, startTs = 0) {
+  const { results } = await db
+    .prepare(`
+      SELECT t.id, t.tx_time_str, t.source_id, s.alias_name AS source_name,
+             t.tx_type, t.amount, t.description, t.detail
+      FROM transactions t
+      LEFT JOIN cake_sources s ON s.id = t.source_id
+      WHERE t.chat_id = ? AND t.tx_timestamp >= ?
+      ORDER BY t.tx_timestamp DESC, t.id DESC
+    `)
+    .bind(String(chatId), Number(startTs))
+    .all();
+  return results || [];
+}

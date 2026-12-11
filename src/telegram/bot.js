@@ -1,10 +1,29 @@
 // src/telegram/bot.js
 
 import { createMagicLink } from './auth.js';
+import { renderBarChartPng } from '../cake/chart-png.js';
+import { generateCsvString } from '../api/analytics.js';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const VN_TIMEZONE = 'Asia/Ho_Chi_Minh';
 const DEFAULT_MAGIC_LINK_TTL = 86400;
+
+export const TELEGRAM_BOT_COMMANDS = [
+  { command: 'start', description: 'Khởi động & hướng dẫn sử dụng' },
+  { command: 'menu', description: 'Mở bảng điều khiển nhanh' },
+  { command: 'add', description: 'Thêm link sao kê Cake (/add <url>)' },
+  { command: 'status', description: 'Xem số dư & tổng thu/chi các quỹ' },
+  { command: 'scan', description: 'Quét giao dịch mới ngay' },
+  { command: 'homnay', description: 'Báo cáo thu chi hôm nay' },
+  { command: 'thang', description: 'Báo cáo thu chi tháng này' },
+  { command: 'nam', description: 'Báo cáo thu chi năm nay' },
+  { command: 'bieudo', description: 'Vẽ ảnh biểu đồ Thu/Chi' },
+  { command: 'tim', description: 'Tìm giao dịch (/tim từ khóa)' },
+  { command: 'xuat', description: 'Xuất file CSV sao kê' },
+  { command: 'config', description: 'Mở Web Dashboard & Cấu hình' },
+  { command: 'pause', description: 'Tạm dừng thông báo' },
+  { command: 'resume', description: 'Bật lại thông báo' },
+];
 
 export function escapeHtml(value) {
   if (value === null || value === undefined) return '';
@@ -41,6 +60,17 @@ function formatDateTimeVN(input) {
   }).format(date);
 }
 
+function getVnPeriodStartSec(period) {
+  const vnNow = new Date(Date.now() + 7 * 3600 * 1000);
+  const y = vnNow.getUTCFullYear();
+  const m = String(vnNow.getUTCMonth() + 1).padStart(2, '0');
+  const d = String(vnNow.getUTCDate()).padStart(2, '0');
+  if (period === 'today') return Math.floor(Date.parse(`${y}-${m}-${d}T00:00:00+07:00`) / 1000);
+  if (period === 'month') return Math.floor(Date.parse(`${y}-${m}-01T00:00:00+07:00`) / 1000);
+  if (period === 'year') return Math.floor(Date.parse(`${y}-01-01T00:00:00+07:00`) / 1000);
+  return 0;
+}
+
 function timingSafeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
   if (a.length !== b.length) return false;
@@ -49,6 +79,15 @@ function timingSafeEqual(a, b) {
     diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
   }
   return diff === 0;
+}
+
+export async function registerBotCommands(env) {
+  if (!env?.TELEGRAM_BOT_TOKEN) return;
+  await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/setMyCommands`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({ commands: TELEGRAM_BOT_COMMANDS }),
+  });
 }
 
 export async function sendMessage(env, chatId, text, options = {}) {
@@ -75,9 +114,45 @@ export async function sendMessage(env, chatId, text, options = {}) {
 
   const data = await res.json();
   if (!res.ok || !data.ok) {
-    throw new Error(
-      `Telegram sendMessage failed (${res.status}): ${data.description || 'Unknown error'}`
-    );
+    throw new Error(`Telegram sendMessage failed (${res.status}): ${data.description || 'Unknown error'}`);
+  }
+  return data.result;
+}
+
+export async function sendTelegramPhoto(env, chatId, pngBytes, caption = '') {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('photo', new Blob([pngBytes], { type: 'image/png' }), 'chart.png');
+  if (caption) {
+    form.append('caption', caption);
+    form.append('parse_mode', 'HTML');
+  }
+  const res = await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, {
+    method: 'POST',
+    body: form,
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    throw new Error(`Telegram sendPhoto failed: ${data.description || res.status}`);
+  }
+  return data.result;
+}
+
+export async function sendTelegramDocument(env, chatId, content, filename, caption = '') {
+  const form = new FormData();
+  form.append('chat_id', String(chatId));
+  form.append('document', new Blob([content], { type: 'text/csv;charset=utf-8' }), filename);
+  if (caption) {
+    form.append('caption', caption);
+    form.append('parse_mode', 'HTML');
+  }
+  const res = await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`, {
+    method: 'POST',
+    body: form,
+  });
+  const data = await res.json();
+  if (!res.ok || !data.ok) {
+    throw new Error(`Telegram sendDocument failed: ${data.description || res.status}`);
   }
   return data.result;
 }
@@ -106,7 +181,14 @@ export async function sendTransactionAlert(env, chatId, source, tx, groupInfo = 
     `🕒 <b>Thời gian:</b> ${timeStr}${balanceLine}`,
   ].join('\n');
 
-  return sendMessage(env, chatId, text);
+  return sendMessage(env, chatId, text, {
+    reply_markup: {
+      inline_keyboard: [[
+        { text: '📊 Biểu đồ tháng', callback_data: 'cmd:bieudo:month' },
+        { text: '📥 Xuất CSV', callback_data: 'cmd:xuat:month' },
+      ]],
+    },
+  });
 }
 
 export async function sendNotifyEvent(env, event) {
@@ -170,26 +252,31 @@ function getChatTitle(chat) {
   return fullName || chat?.username || `Chat ${chat?.id}`;
 }
 
-async function handleStart(env, chatId, chatType) {
-  const isGroup = chatType === 'group' || chatType === 'supergroup';
-  const scopeNote = isGroup
-    ? 'Nhóm này đã sẵn sàng theo dõi biến động quỹ chung Cake.'
-    : 'Tài khoản của bạn đã sẵn sàng theo dõi quỹ Cake.';
-
+async function handleMenu(env, chatId) {
+  try { await registerBotCommands(env); } catch {}
   const text = [
-    `👋 <b>Chào mừng đến với Cake Statement Monitor!</b>`,
-    scopeNote,
-    '',
-    '<b>Các lệnh hỗ trợ:</b>',
-    '• /add <code>&lt;url_cake&gt;</code> — Thêm nhanh link sao kê Cake',
-    '• /status — Xem danh sách quỹ, số dư và tổng thu/chi',
-    '• /scan — Quét giao dịch mới ngay lập tức',
-    '• /config — Nhận link Web UI cấu hình &amp; báo cáo riêng',
-    '• /pause — Tạm dừng nhận thông báo biến động',
-    '• /resume — Bật lại thông báo biến động',
+    `👋 <b>Cake Statement Monitor — Bảng điều khiển</b>`,
+    `Chọn nhanh tác vụ bên dưới hoặc gõ <code>/</code> để xem toàn bộ lệnh.`,
   ].join('\n');
 
-  await sendMessage(env, chatId, text);
+  await sendMessage(env, chatId, text, {
+    reply_markup: {
+      inline_keyboard: [
+        [
+          { text: '💳 Trạng thái quỹ', callback_data: 'cmd:status' },
+          { text: '🔍 Quét ngay', callback_data: 'cmd:scan' },
+        ],
+        [
+          { text: '📅 Hôm nay', callback_data: 'cmd:report:today' },
+          { text: '📆 Tháng này', callback_data: 'cmd:report:month' },
+        ],
+        [
+          { text: '📊 Biểu đồ PNG', callback_data: 'cmd:bieudo:month' },
+          { text: '📥 Xuất CSV', callback_data: 'cmd:xuat:month' },
+        ],
+      ],
+    },
+  });
 }
 
 async function handleConfig(request, env, chat) {
@@ -207,7 +294,7 @@ async function handleConfig(request, env, chat) {
 
   const isGroup = chatType === 'group' || chatType === 'supergroup';
   const groupNotice = isGroup
-    ? '\n\n⚠️ <i>Lưu ý: Link này dùng chung để cấu hình và xem báo cáo cho cả nhóm, vui lòng không chia sẻ ra ngoài nhóm.</i>'
+    ? '\n\n⚠️ <i>Lưu ý: Link này dùng chung để cấu hình và xem báo cáo cho cả nhóm.</i>'
     : '';
 
   const text = [
@@ -220,29 +307,77 @@ async function handleConfig(request, env, chat) {
   await sendMessage(env, chatId, text);
 }
 
+async function handlePeriodReport(env, chatId, period, deps) {
+  const startTs = getVnPeriodStartSec(period);
+  const stats = await deps.getPeriodReport(env, String(chatId), startTs);
+  const label = period === 'today' ? 'Hôm nay' : period === 'month' ? 'Tháng này' : 'Năm nay';
+  const net = Number(stats.total_income || 0) - Number(stats.total_expense || 0);
+  const netSign = net >= 0 ? '+' : '-';
+
+  const text = [
+    `📊 <b>Báo cáo Thu/Chi (${label})</b>`,
+    `• 🟢 Tổng thu (${stats.income_count || 0} GD): <code>+${escapeHtml(formatVND(stats.total_income))}</code>`,
+    `• 🔴 Tổng chi (${stats.expense_count || 0} GD): <code>-${escapeHtml(formatVND(stats.total_expense))}</code>`,
+    `• ⚖️ Chênh lệch ròng: <b>${netSign}${escapeHtml(formatVND(net))}</b>`,
+    `• 📦 Tổng giao dịch: <b>${stats.tx_count || 0}</b>`,
+  ].join('\n');
+
+  await sendMessage(env, chatId, text);
+}
+
+async function handleChartCommand(env, chatId, periodArg, deps) {
+  const period = periodArg === 'nam' || periodArg === 'year' ? 'year' : 'month';
+  const startTs = getVnPeriodStartSec(period);
+  const series = await deps.getDailySeries(env, String(chatId), startTs);
+  const title = period === 'year' ? 'CAKE THU CHI NAM NAY' : 'CAKE THU CHI THANG NAY';
+  const png = renderBarChartPng(series, title);
+  await sendTelegramPhoto(env, chatId, png, `📊 <b>Biểu đồ Thu vs Chi (${period === 'year' ? 'Năm nay' : 'Tháng này'})</b>`);
+}
+
+async function handleExportCommand(env, chatId, periodArg, deps) {
+  const period = periodArg === 'homnay' || periodArg === 'today' ? 'today' : periodArg === 'nam' || periodArg === 'year' ? 'year' : 'month';
+  const startTs = getVnPeriodStartSec(period);
+  const rows = await deps.getExportRows(env, String(chatId), startTs);
+  const csv = generateCsvString(rows);
+  const filename = `cake-statement-${period}.csv`;
+  await sendTelegramDocument(env, chatId, csv, filename, `📥 File sao kê CSV (${rows.length} giao dịch).`);
+}
+
+async function handleSearchCommand(env, chatId, keyword, deps) {
+  if (!keyword) {
+    await sendMessage(env, chatId, '❗ Nhập từ khóa cần tìm. Ví dụ: <code>/tim PHAN GIANG NAM</code>');
+    return;
+  }
+  const items = await deps.searchTransactions(env, String(chatId), keyword, 10);
+  if (!items.length) {
+    await sendMessage(env, chatId, `🔎 Không tìm thấy giao dịch nào khớp với "<b>${escapeHtml(keyword)}</b>".`);
+    return;
+  }
+  const lines = [`🔎 <b>Kết quả tìm kiếm "${escapeHtml(keyword)}"</b> (${items.length} gần nhất):`, ''];
+  for (const tx of items) {
+    const sign = tx.tx_type === 'income' ? '🟢 +' : '🔴 -';
+    lines.push(`${sign}<b>${escapeHtml(formatVND(tx.amount))}</b> | ${escapeHtml(tx.description || tx.title)} (${escapeHtml(tx.tx_time_str)})`);
+  }
+  await sendMessage(env, chatId, lines.join('\n'));
+}
+
 async function handleAdd(env, message, args, deps) {
   const chatId = message.chat.id;
   if (!args) {
-    await sendMessage(
-      env,
-      chatId,
-      '❗ Vui lòng nhập link sao kê Cake.\nVí dụ: <code>/add https://statement.cake.vn/view?encoded_id=...</code>'
-    );
+    await sendMessage(env, chatId, '❗ Nhập link sao kê Cake. Ví dụ: <code>/add https://statement.cake.vn/view?encoded_id=...</code>');
     return;
   }
-
   const rawInput = args.split(/\s+/)[0];
   try {
     const result = await deps.addSource(env, String(chatId), rawInput, {
       chatType: message.chat.type,
       chatTitle: getChatTitle(message.chat),
     });
-
     const sourceName = escapeHtml(result?.alias_name || 'Quỹ Cake mới');
     await sendMessage(
       env,
       chatId,
-      `✅ Đã thêm quỹ <b>${sourceName}</b> (Số dư: <code>${escapeHtml(formatVND(result?.balance ?? 0))}</code>).\nDùng /config để mở trang báo cáo &amp; biểu đồ.`
+      `✅ Đã thêm quỹ <b>${sourceName}</b> (Số dư: <code>${escapeHtml(formatVND(result?.balance ?? 0))}</code>).\nDùng /config để mở Web Dashboard.`
     );
   } catch (err) {
     await sendMessage(env, chatId, `❌ Không thể thêm quỹ: ${escapeHtml(err.message)}`);
@@ -252,11 +387,7 @@ async function handleAdd(env, message, args, deps) {
 async function handleStatus(env, chatId, deps) {
   const sources = await deps.getSourcesStatus(env, String(chatId));
   if (!sources || sources.length === 0) {
-    await sendMessage(
-      env,
-      chatId,
-      '📭 Hiện chưa có quỹ nào được theo dõi.\nDùng <code>/add &lt;url_cake&gt;</code> để bắt đầu.'
-    );
+    await sendMessage(env, chatId, '📭 Hiện chưa có quỹ nào được theo dõi.\nDùng <code>/add &lt;url_cake&gt;</code> để bắt đầu.');
     return;
   }
 
@@ -272,7 +403,6 @@ async function handleStatus(env, chatId, deps) {
       ''
     );
   }
-
   await sendMessage(env, chatId, lines.join('\n').trim());
 }
 
@@ -280,26 +410,19 @@ async function handleScan(env, chatId, deps) {
   await sendMessage(env, chatId, '🔍 Đang quét sao kê các quỹ...');
   const summary = await deps.scanChatSources(env, String(chatId));
   const totalNew = (summary?.results || []).reduce((s, r) => s + (r.insertedCount || 0), 0);
-
-  await sendMessage(
-    env,
-    chatId,
-    `✅ Hoàn tất quét <b>${summary?.totalSources ?? 0}</b> quỹ. Phát hiện <b>${totalNew}</b> giao dịch mới.`
-  );
+  await sendMessage(env, chatId, `✅ Hoàn tất quét <b>${summary?.totalSources ?? 0}</b> quỹ. Phát hiện <b>${totalNew}</b> giao dịch mới.`);
 }
 
 async function handlePauseResume(env, chatId, paused, deps) {
   await deps.setNotificationsPaused(env, String(chatId), paused);
   const text = paused
-    ? '⏸ Đã <b>tạm dừng</b> quét &amp; thông báo cho cuộc trò chuyện này. Dùng /resume để bật lại.'
+    ? '⏸ Đã <b>tạm dừng</b> quét &amp; thông báo. Dùng /resume để bật lại.'
     : '▶️ Đã <b>bật lại</b> quét &amp; thông báo biến động giao dịch.';
   await sendMessage(env, chatId, text);
 }
 
 export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
-  if (request.method !== 'POST') {
-    return new Response('Method Not Allowed', { status: 405 });
-  }
+  if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
 
   if (env.TELEGRAM_WEBHOOK_SECRET) {
     const incomingSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
@@ -315,24 +438,40 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
     return new Response('Bad Request', { status: 400 });
   }
 
-  const message = update?.message;
-  if (!message?.chat?.id || !message?.text) {
-    return new Response('OK', { status: 200 });
-  }
+  const processUpdate = async () => {
+    // Handle Inline Keyboard Callback Query
+    if (update?.callback_query) {
+      const cq = update.callback_query;
+      const chatId = cq.message?.chat?.id;
+      const data = cq.data || '';
+      if (env.TELEGRAM_BOT_TOKEN) {
+        await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ callback_query_id: cq.id }),
+        }).catch(() => {});
+      }
+      if (!chatId) return;
+      if (data === 'cmd:status') await handleStatus(env, chatId, deps);
+      else if (data === 'cmd:scan') await handleScan(env, chatId, deps);
+      else if (data.startsWith('cmd:report:')) await handlePeriodReport(env, chatId, data.split(':')[2], deps);
+      else if (data.startsWith('cmd:bieudo:')) await handleChartCommand(env, chatId, data.split(':')[2], deps);
+      else if (data.startsWith('cmd:xuat:')) await handleExportCommand(env, chatId, data.split(':')[2], deps);
+      return;
+    }
 
-  const parsed = parseCommand(message.text, env.TELEGRAM_BOT_USERNAME);
-  if (!parsed) {
-    return new Response('OK', { status: 200 });
-  }
+    const message = update?.message;
+    if (!message?.chat?.id || !message?.text) return;
 
-  const chatId = message.chat.id;
-  const chatType = message.chat.type || 'private';
+    const parsed = parseCommand(message.text, env.TELEGRAM_BOT_USERNAME);
+    if (!parsed) return;
 
-  const processCommand = async () => {
+    const chatId = message.chat.id;
     try {
       switch (parsed.command) {
         case 'start':
-          await handleStart(env, chatId, chatType);
+        case 'menu':
+          await handleMenu(env, chatId);
           break;
         case 'config':
           await handleConfig(request, env, message.chat);
@@ -346,6 +485,24 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
         case 'scan':
           await handleScan(env, chatId, deps);
           break;
+        case 'homnay':
+          await handlePeriodReport(env, chatId, 'today', deps);
+          break;
+        case 'thang':
+          await handlePeriodReport(env, chatId, 'month', deps);
+          break;
+        case 'nam':
+          await handlePeriodReport(env, chatId, 'year', deps);
+          break;
+        case 'bieudo':
+          await handleChartCommand(env, chatId, parsed.args, deps);
+          break;
+        case 'tim':
+          await handleSearchCommand(env, chatId, parsed.args, deps);
+          break;
+        case 'xuat':
+          await handleExportCommand(env, chatId, parsed.args, deps);
+          break;
         case 'pause':
           await handlePauseResume(env, chatId, true, deps);
           break;
@@ -357,18 +514,14 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
       }
     } catch (err) {
       console.error(`Error handling /${parsed.command} for chat ${chatId}:`, err);
-      try {
-        await sendMessage(env, chatId, '❌ Đã xảy ra lỗi khi xử lý lệnh. Vui lòng thử lại sau.');
-      } catch (sendErr) {
-        console.error('Failed to send error message:', sendErr);
-      }
+      await sendMessage(env, chatId, '❌ Đã xảy ra lỗi khi xử lý lệnh. Vui lòng thử lại sau.').catch(() => {});
     }
   };
 
   if (ctx?.waitUntil) {
-    ctx.waitUntil(processCommand());
+    ctx.waitUntil(processUpdate());
   } else {
-    await processCommand();
+    await processUpdate();
   }
 
   return new Response('OK', { status: 200 });

@@ -1,53 +1,59 @@
 # Cake Statement Monitor
 
-Hệ thống theo dõi giao dịch quỹ chung Cake chạy trên **Cloudflare Workers** + **Cloudflare D1**, hỗ trợ đa người dùng / đa nhóm Telegram, tự động quét định kỳ bằng Cron Trigger, giao diện Web cấu hình & báo cáo biểu đồ (Chart.js) và xuất CSV chuẩn Excel tiếng Việt.
+[![Deploy to Cloudflare](https://deploy.workers.cloudflare.com/button)](https://deploy.workers.cloudflare.com/?url=https://github.com/trunghieuth10/cake-statement-monitor)
+[![CI](https://github.com/trunghieuth10/cake-statement-monitor/actions/workflows/ci.yml/badge.svg)](https://github.com/trunghieuth10/cake-statement-monitor/actions/workflows/ci.yml)
 
-## Tính năng chính
-- **Đa user / Đa nhóm Telegram**: Mỗi cá nhân hoặc nhóm có `chat_id` riêng, dùng lệnh `/config` để nhận Magic Link (HMAC-SHA256) truy cập giao diện quản lý riêng.
-- **Quét tự động & Dừng sớm**: Tự động parse `<script id="initial-statement-data">` và phân trang `gw.cake.vn/public/user-group-account/statement`, dừng sớm khi gặp giao dịch đã lưu để tối ưu hạn mức Workers Free tier.
-- **Chống trùng lặp & Chống spam**: Dùng `SHA-256` hash (`tx_hash`) và cờ `is_initial_sync` (lần đầu thêm link chỉ đồng bộ lịch sử và gửi 1 tin tóm tắt).
-- **Báo cáo trực quan & Xuất CSV**: Biểu đồ cột Thu/Chi theo ngày, biểu đồ tròn Top đối tác, lọc theo quỹ/thời gian/từ khóa và xuất CSV kèm UTF-8 BOM.
+> Hệ thống theo dõi biến động quỹ chung Cake by VPBank, báo cáo biểu đồ PNG & xuất CSV ngay trên Telegram và Web Dashboard — chạy trọn gói trên **1 Cloudflare Worker + 1 D1 SQLite**.
 
-## Các bước triển khai
+---
 
-### 1. Tạo Bot Telegram qua BotFather
-1. Mở Telegram, tìm **@BotFather** và gửi `/newbot`.
-2. Đặt tên và username cho bot (kết thúc bằng `bot`).
-3. Lưu lại **Bot Token** (`TELEGRAM_BOT_TOKEN`).
+## Tính năng nổi bật
 
-### 2. Cài đặt & tạo D1 Database
+- **Quét sao kê Cake tự động (`scheduled()` mỗi 5 phút):** Trích xuất JSON từ `<script id="initial-statement-data">` và phân trang `gw.cake.vn/public/user-group-account/statement`, dừng sớm khi gặp giao dịch cũ để tiết kiệm subrequest Free tier.
+- **Đa người dùng / Đa nhóm Telegram (`chat_id` độc lập):** Mỗi cá nhân hoặc nhóm có danh sách quỹ, ngưỡng thông báo và Magic Link (HMAC-SHA256) truy cập Web Dashboard riêng qua `/config`.
+- **Báo cáo & Biểu đồ PNG ngay trên Telegram:**
+  - `/homnay`, `/thang`, `/nam` — Thống kê Thu/Chi & Chênh lệch ròng theo giờ Việt Nam (`UTC+7`).
+  - `/bieudo` — Tự vẽ ảnh PNG biểu đồ cột Thu/Chi thuần JS (không cần headless browser) và gửi thẳng về Telegram.
+  - `/xuat` — Gửi thẳng file `.csv` chuẩn UTF-8 BOM (mở đúng tiếng Việt trên Excel) ngay trong chat.
+  - `/tim <từ khóa>` — Tìm kiếm nhanh đối tác hoặc nội dung chuyển khoản.
+- **Web Dashboard & Cấu hình:** 4 thẻ KPI, biểu đồ Chart.js (cột Thu/Chi theo ngày, tròn Top đối tác), lọc đa tiêu chí, xuất CSV và quản lý bật/tắt/ngưỡng cảnh báo cho từng quỹ.
+
+---
+
+## Triển khai lên Cloudflare
+
+### 1. Tạo Bot Telegram qua `@BotFather`
+1. Nhắn `/newbot` cho `@BotFather` để lấy `TELEGRAM_BOT_TOKEN`.
+2. Gõ `/setcommands` (hoặc gọi `/menu` sau khi deploy) để kích hoạt menu lệnh tiếng Việt.
+
+### 2. Tạo D1 Database & chạy Migrations
 ```bash
 npm install
 npx wrangler login
 npx wrangler d1 create cake_monitor_db
 ```
-Copy `database_id` trong output và thay vào `<YOUR_D1_DATABASE_ID>` trong `wrangler.toml`.
-
-### 3. Khởi tạo schema database
+Copy `database_id` vào `wrangler.jsonc`, sau đó áp dụng migration:
 ```bash
 # Local dev:
-npm run db:init:local
+npm run db:migrate:local
 
 # Production:
-npm run db:init:remote
+npm run db:migrate:remote
 ```
 
-### 4. Cấu hình Secrets
+### 3. Cấu hình Secrets
 ```bash
-# Local dev:
-cp .dev.vars.example .dev.vars
-
-# Production:
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put AUTH_SECRET
 npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 ```
+*(Khuyến nghị tạo `AUTH_SECRET` và `TELEGRAM_WEBHOOK_SECRET` bằng `openssl rand -hex 32`.)*
 
-### 5. Deploy & Đăng ký Webhook Telegram
+### 4. Deploy & Đăng ký Webhook Telegram
 ```bash
 npm run deploy
 ```
-Sau khi có URL Worker (vd: `https://cake-statement-monitor.<subdomain>.workers.dev`), đăng ký webhook:
+Đăng ký Webhook (thay `<...>` bằng giá trị thật):
 ```bash
 curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
   -H "Content-Type: application/json" \
@@ -58,14 +64,19 @@ curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
 ```
 
 ## Lệnh Telegram Bot
-- `/start` — Hướng dẫn sử dụng
-- `/config` — Nhận Magic Link mở Web UI cấu hình & báo cáo riêng
+- `/start` / `/menu` — Hướng dẫn & đồng bộ menu lệnh bot
 - `/add <url_cake>` — Thêm nhanh link sao kê Cake
 - `/status` — Xem số dư, tổng thu/chi các quỹ đang theo dõi
 - `/scan` — Quét giao dịch mới ngay lập tức
+- `/homnay`, `/thang`, `/nam` — Báo cáo thu chi theo kỳ
+- `/bieudo` — Nhận ảnh PNG biểu đồ Thu/Chi
+- `/xuat` — Nhận file CSV sao kê
+- `/tim <từ khóa>` — Tìm giao dịch
+- `/config` — Nhận Magic Link mở Web Dashboard & Cấu hình
 - `/pause` / `/resume` — Tạm dừng hoặc bật lại thông báo
 
 ## Kiểm thử
 ```bash
+npm run check
 npm test
 ```

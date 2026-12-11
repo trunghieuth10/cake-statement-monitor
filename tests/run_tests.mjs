@@ -15,6 +15,7 @@ import {
 } from '../src/cake/parser.js';
 import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
 import { generateCsvString } from '../src/api/analytics.js';
+import { renderBarChartPng } from '../src/cake/chart-png.js';
 
 test('1. extractEncodedId validate URL statement.cake.vn & chống SSRF', () => {
   const id = 'Mx8jEHJAKgl7aPbMZeluwcvo7Rv0CAwOnn1fGXAVx_5eFzy7ehomrUXOFBQ';
@@ -105,4 +106,16 @@ test('6. generateCsvString tạo CSV có UTF-8 BOM và escape ký tự đặc bi
   const lines = csv.slice(1).split('\r\n');
   assert.equal(lines.length, 2);
   assert.match(lines[1], /"10\/12\/2026, 17:47",Hieu chi,Chi,-52000,Tới LÊ THỊ THU HOA,"Tiền trà sữa, ""Phúc Long"""/);
+});
+
+test('7. renderBarChartPng tạo file PNG hợp lệ thuần JS (PNG signature + kích thước > 1KB)', () => {
+  const png = renderBarChartPng([
+    { date: '2026-12-09', income: 405000, expense: 440000 },
+    { date: '2026-12-10', income: 0, expense: 140000 },
+  ], 'CAKE THU CHI');
+
+  assert.ok(png instanceof Uint8Array);
+  assert.ok(png.length > 1000);
+  // PNG Magic Bytes: 137 80 78 71 13 10 26 10
+  assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
 });
