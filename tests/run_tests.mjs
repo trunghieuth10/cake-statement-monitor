@@ -1,0 +1,108 @@
+// tests/run_tests.mjs
+import test from 'node:test';
+import assert from 'node:assert/strict';
+import { webcrypto } from 'node:crypto';
+
+if (!globalThis.crypto) {
+  globalThis.crypto = webcrypto;
+}
+
+import {
+  extractEncodedId,
+  parseInitialStatementHtml,
+  parseCakeTime,
+  computeTxHash,
+} from '../src/cake/parser.js';
+import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
+import { generateCsvString } from '../src/api/analytics.js';
+
+test('1. extractEncodedId validate URL statement.cake.vn & chống SSRF', () => {
+  const id = 'Mx8jEHJAKgl7aPbMZeluwcvo7Rv0CAwOnn1fGXAVx_5eFzy7ehomrUXOFBQ';
+  assert.equal(extractEncodedId(`https://statement.cake.vn/view?encoded_id=${id}`), id);
+  assert.equal(extractEncodedId(id), id);
+
+  assert.throws(() => extractEncodedId('https://evil.com/view?encoded_id=abcdef1234'), /statement\.cake\.vn/);
+  assert.throws(() => extractEncodedId('https://statement.cake.vn@evil.com/view?encoded_id=abcdef1234'), /xác thực/);
+  assert.throws(() => extractEncodedId('short'), /không hợp lệ/);
+});
+
+test('2. parseInitialStatementHtml trích xuất JSON từ HTML Cake thật', () => {
+  const mockHtml = `
+    <!DOCTYPE html><html><body>
+      <script id="initial-statement-data" type="application/json">
+        {"encoded_id":"Mx8jEHJAKgl7aPbMZeluwcvo7Rv0CAwOnn1fGXAVx_5eFzy7ehomrUXOFBQ","data":{"transactions":[{"title":"Chuyển tiền","description":"Tới LE THI THU HOA","amount":-52000,"time":"10/12/2026, 17:47","is_refund":false,"detail":"Chuyen khoan tu Cake"}],"group_info":{"owner_name":"NGUYỄN TRUNG HIẾU","group_name":"Hieu chi","balance":11342491},"next_page":"abc"}}
+      </script>
+    </body></html>
+  `;
+  const parsed = parseInitialStatementHtml(mockHtml);
+  assert.equal(parsed.groupInfo.group_name, 'Hieu chi');
+  assert.equal(parsed.groupInfo.balance, 11342491);
+  assert.equal(parsed.transactions.length, 1);
+  assert.equal(parsed.transactions[0].amount, -52000);
+  assert.equal(parsed.nextPage, 'abc');
+});
+
+test('3. parseCakeTime chuyển "10/12/2026, 17:47" sang ISO & Unix timestamp (UTC+7)', () => {
+  const res = parseCakeTime('10/12/2026, 17:47');
+  assert.equal(res.iso, '2026-12-10T17:47:00+07:00');
+  assert.equal(res.timestampSec, Math.floor(Date.parse('2026-12-10T17:47:00+07:00') / 1000));
+  assert.throws(() => parseCakeTime('31/02/2026, 10:00'));
+});
+
+test('4. computeTxHash tạo SHA-256 ổn định chống trùng lặp', async () => {
+  const tx = {
+    time: '10/12/2026, 17:47',
+    amount: -52000,
+    title: 'Chuyển tiền',
+    description: 'Tới LE THI THU HOA',
+    detail: 'Chuyen khoan tu Cake',
+  };
+  const h1 = await computeTxHash('fund123456', tx);
+  const h2 = await computeTxHash('fund123456', { ...tx, detail: '  Chuyen khoan   tu Cake  ' });
+  const h3 = await computeTxHash('fund123456', { ...tx, amount: -53000 });
+
+  assert.equal(h1.length, 64);
+  assert.equal(h1, h2);
+  assert.notEqual(h1, h3);
+});
+
+test('5. HMAC-SHA256 Magic Token ký, xác thực, hết hạn và chống giả mạo', async () => {
+  const secret = 'test-secret-key-2026';
+  const token = await signMagicToken(
+    { chat_id: '-100123456789', chat_type: 'supergroup', chat_title: 'Nhóm Quỹ Ăn Trưa' },
+    secret,
+    3600
+  );
+
+  const ok = await verifyMagicToken(token, secret);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.payload.chat_id, '-100123456789');
+  assert.equal(ok.payload.chat_title, 'Nhóm Quỹ Ăn Trưa');
+
+  const badSecret = await verifyMagicToken(token, 'wrong-secret');
+  assert.equal(badSecret.valid, false);
+
+  const expiredToken = await signMagicToken({ chat_id: '123' }, secret, -10);
+  const expired = await verifyMagicToken(expiredToken, secret);
+  assert.equal(expired.valid, false);
+  assert.equal(expired.error, 'Token expired');
+});
+
+test('6. generateCsvString tạo CSV có UTF-8 BOM và escape ký tự đặc biệt', () => {
+  const csv = generateCsvString([
+    {
+      id: 1,
+      tx_time_str: '10/12/2026, 17:47',
+      source_name: 'Hieu chi',
+      tx_type: 'expense',
+      amount: -52000,
+      description: 'Tới LÊ THỊ THU HOA',
+      detail: 'Tiền trà sữa, "Phúc Long"',
+    },
+  ]);
+
+  assert.equal(csv.startsWith('\uFEFF'), true);
+  const lines = csv.slice(1).split('\r\n');
+  assert.equal(lines.length, 2);
+  assert.match(lines[1], /"10\/12\/2026, 17:47",Hieu chi,Chi,-52000,Tới LÊ THỊ THU HOA,"Tiền trà sữa, ""Phúc Long"""/);
+});

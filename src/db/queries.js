@@ -1,0 +1,288 @@
+// src/db/queries.js
+
+const D1_BATCH_CHUNK_SIZE = 50;
+
+async function runInBatches(db, statements) {
+  if (!statements.length) return [];
+  const results = [];
+  for (let i = 0; i < statements.length; i += D1_BATCH_CHUNK_SIZE) {
+    const chunk = statements.slice(i, i + D1_BATCH_CHUNK_SIZE);
+    const res = await db.batch(chunk);
+    results.push(...res);
+  }
+  return results;
+}
+
+export async function upsertCakeSource(db, {
+  chatId,
+  chatType = 'private',
+  chatTitle = null,
+  encodedId,
+  sourceUrl,
+  aliasName = null,
+  ownerName = null,
+  accountId = null,
+  balance = 0,
+  totalIncome = 0,
+  totalExpense = 0,
+  notifyType = 'all',
+  minAmount = 0,
+}) {
+  const sql = `
+    INSERT INTO cake_sources (
+      chat_id, chat_type, chat_title, encoded_id, source_url,
+      alias_name, owner_name, account_id, balance, total_income, total_expense,
+      notify_type, min_amount, is_active, is_initial_sync
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
+    ON CONFLICT (chat_id, encoded_id) DO UPDATE SET
+      chat_type     = excluded.chat_type,
+      chat_title    = COALESCE(excluded.chat_title, cake_sources.chat_title),
+      source_url    = excluded.source_url,
+      alias_name    = COALESCE(excluded.alias_name, cake_sources.alias_name),
+      owner_name    = COALESCE(excluded.owner_name, cake_sources.owner_name),
+      account_id    = COALESCE(excluded.account_id, cake_sources.account_id),
+      balance       = excluded.balance,
+      total_income  = excluded.total_income,
+      total_expense = excluded.total_expense,
+      notify_type   = COALESCE(excluded.notify_type, cake_sources.notify_type),
+      min_amount    = COALESCE(excluded.min_amount, cake_sources.min_amount),
+      is_active     = 1,
+      last_error    = NULL,
+      updated_at    = unixepoch()
+    RETURNING *;
+  `;
+
+  return await db
+    .prepare(sql)
+    .bind(
+      String(chatId),
+      chatType,
+      chatTitle,
+      encodedId,
+      sourceUrl,
+      aliasName,
+      ownerName,
+      accountId,
+      Math.trunc(Number(balance) || 0),
+      Math.trunc(Number(totalIncome) || 0),
+      Math.trunc(Number(totalExpense) || 0),
+      notifyType,
+      Math.trunc(Number(minAmount) || 0)
+    )
+    .first();
+}
+
+export async function getActiveSources(db, chatId = null, limit = 10) {
+  if (chatId !== null) {
+    const { results } = await db
+      .prepare(`
+        SELECT * FROM cake_sources
+        WHERE is_active = 1 AND chat_id = ?
+        ORDER BY COALESCE(last_scan_at, 0) ASC, id ASC
+        LIMIT ?
+      `)
+      .bind(String(chatId), limit)
+      .all();
+    return results || [];
+  }
+
+  const { results } = await db
+    .prepare(`
+      SELECT * FROM cake_sources
+      WHERE is_active = 1
+      ORDER BY COALESCE(last_scan_at, 0) ASC, id ASC
+      LIMIT ?
+    `)
+    .bind(limit)
+    .all();
+  return results || [];
+}
+
+export async function getSourcesByChat(db, chatId) {
+  const { results } = await db
+    .prepare(`
+      SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count
+      FROM cake_sources s
+      WHERE s.chat_id = ?
+      ORDER BY s.is_active DESC, s.created_at DESC
+    `)
+    .bind(String(chatId))
+    .all();
+  return results || [];
+}
+
+export async function getSourceById(db, sourceId, chatId) {
+  return await db
+    .prepare(`SELECT * FROM cake_sources WHERE id = ? AND chat_id = ?`)
+    .bind(Number(sourceId), String(chatId))
+    .first();
+}
+
+export async function updateSourceSettings(db, sourceId, chatId, {
+  aliasName,
+  notifyType,
+  minAmount,
+  isActive,
+}) {
+  const fields = [];
+  const params = [];
+
+  if (aliasName !== undefined) {
+    fields.push('alias_name = ?');
+    params.push(aliasName);
+  }
+  if (notifyType !== undefined && ['all', 'income', 'expense'].includes(notifyType)) {
+    fields.push('notify_type = ?');
+    params.push(notifyType);
+  }
+  if (minAmount !== undefined) {
+    fields.push('min_amount = ?');
+    params.push(Math.max(0, Math.trunc(Number(minAmount) || 0)));
+  }
+  if (isActive !== undefined) {
+    fields.push('is_active = ?');
+    params.push(isActive ? 1 : 0);
+  }
+
+  if (!fields.length) return null;
+
+  fields.push('updated_at = unixepoch()');
+  params.push(Number(sourceId), String(chatId));
+
+  return await db
+    .prepare(`UPDATE cake_sources SET ${fields.join(', ')} WHERE id = ? AND chat_id = ? RETURNING *;`)
+    .bind(...params)
+    .first();
+}
+
+export async function setAllSourcesActiveForChat(db, chatId, isActive) {
+  return await db
+    .prepare(`UPDATE cake_sources SET is_active = ?, updated_at = unixepoch() WHERE chat_id = ?`)
+    .bind(isActive ? 1 : 0, String(chatId))
+    .run();
+}
+
+export async function deleteCakeSource(db, sourceId, chatId) {
+  return await db
+    .prepare(`DELETE FROM cake_sources WHERE id = ? AND chat_id = ?`)
+    .bind(Number(sourceId), String(chatId))
+    .run();
+}
+
+export async function updateSourceScanState(db, sourceId, {
+  ownerName = null,
+  accountId = null,
+  balance = null,
+  totalIncome = null,
+  totalExpense = null,
+  lastError = null,
+  clearInitialSync = true,
+}) {
+  const sql = `
+    UPDATE cake_sources
+    SET
+      owner_name      = COALESCE(?, owner_name),
+      account_id      = COALESCE(?, account_id),
+      balance         = COALESCE(?, balance),
+      total_income    = COALESCE(?, total_income),
+      total_expense   = COALESCE(?, total_expense),
+      is_initial_sync = CASE WHEN ? = 1 THEN 0 ELSE is_initial_sync END,
+      last_scan_at    = unixepoch(),
+      last_error      = ?,
+      updated_at      = unixepoch()
+    WHERE id = ?;
+  `;
+
+  return await db
+    .prepare(sql)
+    .bind(
+      ownerName,
+      accountId,
+      balance !== null && balance !== undefined ? Math.trunc(Number(balance)) : null,
+      totalIncome !== null && totalIncome !== undefined ? Math.trunc(Number(totalIncome)) : null,
+      totalExpense !== null && totalExpense !== undefined ? Math.trunc(Number(totalExpense)) : null,
+      clearInitialSync ? 1 : 0,
+      lastError,
+      Number(sourceId)
+    )
+    .run();
+}
+
+export async function loadRecentTxHashes(db, sourceId, limit = 200) {
+  const { results } = await db
+    .prepare(`
+      SELECT tx_hash FROM transactions
+      WHERE source_id = ?
+      ORDER BY tx_timestamp DESC, id DESC
+      LIMIT ?
+    `)
+    .bind(Number(sourceId), limit)
+    .all();
+
+  return new Set((results || []).map((r) => r.tx_hash));
+}
+
+export async function insertTransactionsBatch(db, sourceId, chatId, transactions, markNotified = false) {
+  if (!transactions || !transactions.length) return [];
+
+  const stmt = db.prepare(`
+    INSERT OR IGNORE INTO transactions (
+      source_id, chat_id, tx_hash, title, description, detail,
+      amount, tx_type, tx_time_str, tx_timestamp, is_refund, notified
+    )
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+  `);
+
+  const inserted = [];
+  for (let i = 0; i < transactions.length; i += D1_BATCH_CHUNK_SIZE) {
+    const chunk = transactions.slice(i, i + D1_BATCH_CHUNK_SIZE);
+    const stmts = chunk.map((tx) =>
+      stmt.bind(
+        Number(sourceId),
+        String(chatId),
+        tx.txHash,
+        tx.title || 'Giao dịch',
+        tx.description || null,
+        tx.detail || null,
+        Math.trunc(Number(tx.amount)),
+        tx.txType,
+        tx.txTimeStr,
+        Math.trunc(Number(tx.txTimestamp)),
+        tx.isRefund ? 1 : 0,
+        markNotified ? 1 : 0
+      )
+    );
+    const results = await db.batch(stmts);
+    results.forEach((res, idx) => {
+      if (res?.meta?.changes > 0) {
+        inserted.push(chunk[idx]);
+      }
+    });
+  }
+
+  return inserted;
+}
+
+export async function markTransactionsNotifiedByHashes(db, sourceId, txHashes) {
+  if (!txHashes || !txHashes.length) return;
+  const stmt = db.prepare(`UPDATE transactions SET notified = 1 WHERE source_id = ? AND tx_hash = ?`);
+  const stmts = txHashes.map((h) => stmt.bind(Number(sourceId), h));
+  await runInBatches(db, stmts);
+}
+
+export async function insertScanLog(db, {
+  sourceId,
+  status = 'success',
+  newTxCount = 0,
+  durationMs = null,
+  errorMessage = null,
+}) {
+  return await db
+    .prepare(`
+      INSERT INTO scan_logs (source_id, status, new_tx_count, duration_ms, error_message)
+      VALUES (?, ?, ?, ?, ?)
+    `)
+    .bind(Number(sourceId), status, newTxCount, durationMs, errorMessage)
+    .run();
+}

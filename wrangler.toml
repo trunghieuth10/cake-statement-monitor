@@ -1,0 +1,11 @@
+name = "cake-statement-monitor"
+main = "src/index.js"
+compatibility_date = "2024-11-01"
+
+[triggers]
+crons = ["*/5 * * * *"]
+
+[[d1_databases]]
+binding = "DB"
+database_name = "cake_monitor_db"
+database_id = "<YOUR_D1_DATABASE_ID>"
