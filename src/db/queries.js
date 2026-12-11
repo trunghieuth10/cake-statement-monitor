@@ -1,3 +1,96 @@
+
+let schemaReadyPromise = null;
+
+export function resetSchemaCache() {
+  schemaReadyPromise = null;
+}
+
+export async function ensureSchema(db) {
+  if (!db) return;
+  if (schemaReadyPromise) return schemaReadyPromise;
+
+  schemaReadyPromise = (async () => {
+    try {
+      await db.batch([
+        db.prepare(`CREATE TABLE IF NOT EXISTS cake_sources (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          chat_id TEXT NOT NULL,
+          chat_type TEXT NOT NULL DEFAULT 'private',
+          chat_title TEXT,
+          encoded_id TEXT NOT NULL,
+          source_url TEXT NOT NULL,
+          alias_name TEXT,
+          owner_name TEXT,
+          account_id TEXT,
+          balance INTEGER NOT NULL DEFAULT 0,
+          total_income INTEGER NOT NULL DEFAULT 0,
+          total_expense INTEGER NOT NULL DEFAULT 0,
+          notify_type TEXT NOT NULL DEFAULT 'all',
+          min_amount INTEGER NOT NULL DEFAULT 0,
+          is_active INTEGER NOT NULL DEFAULT 1,
+          is_initial_sync INTEGER NOT NULL DEFAULT 1,
+          backfill_cursor TEXT,
+          backfill_done INTEGER NOT NULL DEFAULT 0,
+          last_scan_at INTEGER,
+          last_error TEXT,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          UNIQUE (chat_id, encoded_id)
+        )`),
+        db.prepare(`CREATE TABLE IF NOT EXISTS transactions (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source_id INTEGER NOT NULL,
+          chat_id TEXT NOT NULL,
+          tx_hash TEXT NOT NULL,
+          title TEXT NOT NULL,
+          description TEXT,
+          detail TEXT,
+          amount INTEGER NOT NULL,
+          tx_type TEXT NOT NULL,
+          tx_time_str TEXT NOT NULL,
+          tx_timestamp INTEGER NOT NULL,
+          is_refund INTEGER NOT NULL DEFAULT 0,
+          notified INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          FOREIGN KEY (source_id) REFERENCES cake_sources(id) ON DELETE CASCADE,
+          UNIQUE (source_id, tx_hash)
+        )`),
+        db.prepare(`CREATE TABLE IF NOT EXISTS scan_logs (
+          id INTEGER PRIMARY KEY AUTOINCREMENT,
+          source_id INTEGER NOT NULL,
+          status TEXT NOT NULL DEFAULT 'success',
+          new_tx_count INTEGER NOT NULL DEFAULT 0,
+          duration_ms INTEGER,
+          error_message TEXT,
+          scanned_at INTEGER NOT NULL DEFAULT (unixepoch()),
+          FOREIGN KEY (source_id) REFERENCES cake_sources(id) ON DELETE CASCADE
+        )`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_cake_sources_active ON cake_sources (is_active, last_scan_at)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_cake_sources_chat ON cake_sources (chat_id, is_active)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_chat_time ON transactions (chat_id, tx_timestamp DESC)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_source_time ON transactions (source_id, tx_timestamp DESC)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_source_type_time ON transactions (source_id, tx_type, tx_timestamp DESC)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_hash ON transactions (tx_hash)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_scan_logs_source_time ON scan_logs (source_id, scanned_at DESC)`),
+      ]);
+
+      const { results: cols } = await db.prepare(`PRAGMA table_info(cake_sources)`).all();
+      const colNames = new Set((cols || []).map((c) => c.name));
+      if (!colNames.has('backfill_cursor')) {
+        await db.prepare(`ALTER TABLE cake_sources ADD COLUMN backfill_cursor TEXT`).run();
+      }
+      if (!colNames.has('backfill_done')) {
+        await db.prepare(`ALTER TABLE cake_sources ADD COLUMN backfill_done INTEGER NOT NULL DEFAULT 0`).run();
+      }
+    } catch (err) {
+      schemaReadyPromise = null;
+      throw err;
+    }
+  })();
+
+  return schemaReadyPromise;
+}
+
 // src/db/queries.js
 
 const D1_BATCH_CHUNK_SIZE = 50;

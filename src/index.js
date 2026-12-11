@@ -2,6 +2,7 @@
 
 import { extractEncodedId, fetchCakeStatement } from './cake/parser.js';
 import {
+  ensureSchema,
   upsertCakeSource,
   getSourcesByChat,
   updateSourceSettings,
@@ -90,6 +91,7 @@ const botDeps = {
 
 export default {
   async fetch(request, env, ctx) {
+    if (env?.DB) await ensureSchema(env.DB);
     const url = new URL(request.url);
     const { pathname } = url;
 
@@ -209,10 +211,11 @@ export default {
   },
 
   async scheduled(event, env, ctx) {
-    ctx.waitUntil(
-      runScheduledScan(env, {
+    ctx.waitUntil((async () => {
+      if (env?.DB) await ensureSchema(env.DB);
+      await runScheduledScan(env, {
         notifyCallback: (ev) => sendNotifyEvent(env, ev),
-      })
-    );
+      });
+    })());
   },
 };
