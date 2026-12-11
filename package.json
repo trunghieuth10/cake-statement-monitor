@@ -12,6 +12,16 @@
     "check": "for f in src/*.js src/*/*.js; do node --check \"$f\"; done",
     "test": "node --test tests/run_tests.mjs"
   },
+  "cloudflare": {
+    "bindings": {
+      "TELEGRAM_BOT_TOKEN": {
+        "description": "Token của Bot Telegram lấy từ @BotFather."
+      },
+      "AUTH_SECRET": {
+        "description": "Chuỗi bí mật ký Magic Link truy cập Web Dashboard (tạo bằng `openssl rand -hex 32`)."
+      }
+    }
+  },
   "devDependencies": {
     "wrangler": "^4.0.0"
   }

@@ -45,9 +45,8 @@ npm run db:migrate:remote
 ```bash
 npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put AUTH_SECRET
-npx wrangler secret put TELEGRAM_WEBHOOK_SECRET
 ```
-*(Khuyến nghị tạo `AUTH_SECRET` và `TELEGRAM_WEBHOOK_SECRET` bằng `openssl rand -hex 32`.)*
+*(Khuyến nghị tạo `AUTH_SECRET` bằng `openssl rand -hex 32`.)*
 
 ### 4. Deploy & Đăng ký Webhook Telegram
 ```bash
@@ -58,8 +57,7 @@ npm run deploy
 curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
   -H "Content-Type: application/json" \
   -d '{
-    "url": "https://<WORKER_DOMAIN>/api/telegram/webhook",
-    "secret_token": "<TELEGRAM_WEBHOOK_SECRET>"
+    "url": "https://<WORKER_DOMAIN>/api/telegram/webhook"
   }'
 ```
 
