@@ -11,6 +11,125 @@ export function renderAppHtml(initialContext = {}) {
   <title>Cake Statement Monitor — Quản lý Quỹ Chung</title>
   <script src="https://cdn.tailwindcss.com"></script>
   <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js"></script>
+
+  <!-- Modal: Edit / Note Transaction -->
+  <div id="tx-edit-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-md w-full p-6">
+      <div class="flex items-center justify-between mb-4">
+        <h3 class="text-base font-bold text-slate-900">Chỉnh sửa &amp; Ghi chú giao dịch</h3>
+        <button type="button" id="btn-close-edit-modal" class="text-slate-400 hover:text-slate-600 text-lg font-bold">&times;</button>
+      </div>
+      <form id="tx-edit-form" class="space-y-3">
+        <input type="hidden" id="edit-tx-id" />
+        <div class="grid grid-cols-2 gap-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Loại</label>
+            <select id="edit-tx-type" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+              <option value="income">Thu (+)</option>
+              <option value="expense">Chi (-)</option>
+            </select>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Số tiền (đ)</label>
+            <input id="edit-tx-amount" type="number" min="1" required class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+          </div>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Đối tác / Mô tả</label>
+          <input id="edit-tx-desc" type="text" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Nội dung chi tiết</label>
+          <textarea id="edit-tx-detail" rows="2" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm"></textarea>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Ghi chú thêm</label>
+          <textarea id="edit-tx-note" rows="2" placeholder="VD: Tiền quỹ tháng 11, đã đối soát..." class="w-full rounded-xl border border-amber-200 bg-amber-50/40 px-3 py-2 text-sm"></textarea>
+        </div>
+        <div class="flex items-center justify-between gap-2 pt-2">
+          <button type="button" id="btn-delete-tx" class="px-3.5 py-2 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold">
+            Xóa GD
+          </button>
+          <div class="flex gap-2">
+            <button type="button" id="btn-cancel-edit-modal" class="px-4 py-2 rounded-xl border border-slate-200 text-sm font-medium">Hủy</button>
+            <button type="submit" class="px-4 py-2 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold">Lưu</button>
+          </div>
+        </div>
+      </form>
+    </div>
+  </div>
+
+  <!-- Modal: Import Historical Transactions -->
+  <div id="tx-import-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between mb-4">
+        <h3 class="text-base font-bold text-slate-900">Import giao dịch cũ lên Dashboard</h3>
+        <button type="button" id="btn-close-import-modal" class="text-slate-400 hover:text-slate-600 text-lg font-bold">&times;</button>
+      </div>
+
+      <div class="space-y-4">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Chọn quỹ đích *</label>
+          <select id="import-source-id" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm"></select>
+        </div>
+
+        <div class="flex gap-2 border-b border-slate-200 pb-2">
+          <button type="button" data-imp-tab="csv" class="imp-tab-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700">Import từ CSV</button>
+          <button type="button" data-imp-tab="manual" class="imp-tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100">Thêm 1 giao dịch</button>
+        </div>
+
+        <form id="import-csv-form" class="space-y-3">
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Chọn file CSV (hoặc dán nội dung bên dưới)</label>
+            <input id="import-csv-file" type="file" accept=".csv,text/csv" class="block w-full text-xs text-slate-600 file:mr-3 file:py-1.5 file:px-3 file:rounded-lg file:border-0 file:text-xs file:font-semibold file:bg-indigo-50 file:text-indigo-700 hover:file:bg-indigo-100" />
+          </div>
+          <div>
+            <textarea id="import-csv-text" rows="5" placeholder="Thời gian,Loại,Số tiền,Đối tác,Nội dung,Ghi chú&#10;01/11/2026, 09:30,Thu,500000,NGUYEN VAN A,Đóng quỹ T11,Đã kiểm tra" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono"></textarea>
+            <p class="text-[11px] text-slate-500 mt-1">Hỗ trợ đúng định dạng file CSV xuất từ Dashboard/Bot (tự động bỏ qua giao dịch trùng).</p>
+          </div>
+          <button type="submit" id="btn-submit-csv" class="w-full py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold">
+            Import CSV
+          </button>
+        </form>
+
+        <form id="import-manual-form" class="hidden space-y-3">
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Thời gian *</label>
+              <input id="manual-time" type="text" required placeholder="01/11/2026, 09:30" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Loại *</label>
+              <select id="manual-type" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+                <option value="income">Thu (+)</option>
+                <option value="expense">Chi (-)</option>
+              </select>
+            </div>
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Số tiền (VND) *</label>
+            <input id="manual-amount" type="number" min="1" required placeholder="100000" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Đối tác / Mô tả</label>
+            <input id="manual-desc" type="text" placeholder="VD: NGUYEN VAN A" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Nội dung chi tiết</label>
+            <input id="manual-detail" type="text" placeholder="VD: Đóng quỹ tháng 11" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+          </div>
+          <div>
+            <label class="block text-xs font-semibold text-slate-700 mb-1">Ghi chú thêm</label>
+            <input id="manual-note" type="text" placeholder="VD: Giao dịch cũ bổ sung" class="w-full rounded-xl border border-amber-200 bg-amber-50/40 px-3 py-2 text-sm" />
+          </div>
+          <button type="submit" class="w-full py-2.5 px-4 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold">
+            Thêm giao dịch
+          </button>
+        </form>
+      </div>
+    </div>
+  </div>
+
   <script>
     tailwind.config = {
       theme: {
@@ -195,9 +314,14 @@ export function renderAppHtml(initialContext = {}) {
               <h2 class="text-sm font-bold text-slate-900">Chi tiết giao dịch</h2>
               <p id="tx-table-subtitle" class="text-xs text-slate-500">0 giao dịch</p>
             </div>
-            <button id="btn-export-csv" type="button" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-emerald-700">
-              Xuất CSV (Excel)
-            </button>
+            <div class="flex items-center gap-2">
+              <button id="btn-open-import" type="button" class="px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700">
+                + Import cũ
+              </button>
+              <button id="btn-export-csv" type="button" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-emerald-700">
+                Xuất CSV (Excel)
+              </button>
+            </div>
           </div>
           <div class="overflow-x-auto">
             <table class="min-w-full divide-y divide-slate-200 text-sm">
@@ -207,8 +331,9 @@ export function renderAppHtml(initialContext = {}) {
                   <th class="px-4 py-3 text-left">Quỹ</th>
                   <th class="px-4 py-3 text-left">Loại</th>
                   <th class="px-4 py-3 text-left">Đối tác</th>
-                  <th class="px-4 py-3 text-left">Nội dung</th>
+                  <th class="px-4 py-3 text-left">Nội dung &amp; Ghi chú</th>
                   <th class="px-4 py-3 text-right">Số tiền</th>
+                  <th id="th-tx-actions" class="px-4 py-3 text-right"></th>
                 </tr>
               </thead>
               <tbody id="tx-tbody" class="divide-y divide-slate-100"></tbody>
@@ -366,6 +491,7 @@ export function renderAppHtml(initialContext = {}) {
 
     const state = {
       sources: [],
+      transactions: [],
       analytics: null,
       page: 1,
       totalPages: 1,
@@ -446,6 +572,8 @@ export function renderAppHtml(initialContext = {}) {
         settingsTabBtn.classList.add('hidden');
         scanAllBtn.classList.add('hidden');
         logoutBtn.classList.add('hidden');
+        document.getElementById('btn-open-import').classList.add('hidden');
+        document.getElementById('th-tx-actions').classList.add('hidden');
         document.getElementById('fund-chat-id-wrap').classList.add('hidden');
         document.getElementById('admin-password-card').classList.add('hidden');
         document.getElementById('btn-revoke-share').classList.add('hidden');
@@ -455,6 +583,8 @@ export function renderAppHtml(initialContext = {}) {
         settingsTabBtn.classList.remove('hidden');
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
+        document.getElementById('btn-open-import').classList.remove('hidden');
+        document.getElementById('th-tx-actions').classList.remove('hidden');
         document.getElementById('fund-chat-id-wrap').classList.remove('hidden');
         document.getElementById('admin-password-card').classList.remove('hidden');
         document.getElementById('btn-revoke-share').classList.remove('hidden');
@@ -464,6 +594,8 @@ export function renderAppHtml(initialContext = {}) {
         settingsTabBtn.classList.remove('hidden');
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
+        document.getElementById('btn-open-import').classList.remove('hidden');
+        document.getElementById('th-tx-actions').classList.remove('hidden');
         document.getElementById('fund-chat-id-wrap').classList.add('hidden');
         document.getElementById('admin-password-card').classList.add('hidden');
         document.getElementById('btn-revoke-share').classList.add('hidden');
@@ -553,6 +685,13 @@ export function renderAppHtml(initialContext = {}) {
         const prevShare = shareSelect.value;
         shareSelect.innerHTML = optionsHtml;
         if ([...shareSelect.options].some(o => o.value === prevShare)) shareSelect.value = prevShare;
+      }
+
+      const importSelect = document.getElementById('import-source-id');
+      if (importSelect) {
+        const prevImp = importSelect.value;
+        importSelect.innerHTML = state.sources.map(s => '<option value="' + s.id + '">' + esc(s.alias_name || s.encoded_id || ('Quỹ #' + s.id)) + '</option>').join('');
+        if ([...importSelect.options].some(o => o.value === prevImp)) importSelect.value = prevImp;
       }
 
       const listEl = document.getElementById('sources-list');
@@ -650,6 +789,7 @@ export function renderAppHtml(initialContext = {}) {
     }
 
     function renderTable(txData) {
+      state.transactions = txData.items || [];
       state.totalPages = txData.totalPages || 1;
       document.getElementById('tx-table-subtitle').textContent = txData.total + ' giao dịch';
       document.getElementById('tx-page-info').textContent = 'Trang ' + txData.page + ' / ' + state.totalPages;
@@ -657,20 +797,27 @@ export function renderAppHtml(initialContext = {}) {
       document.getElementById('btn-next-page').disabled = txData.page >= state.totalPages;
 
       const tbody = document.getElementById('tx-tbody');
-      if (!txData.items?.length) {
-        tbody.innerHTML = '<tr><td colspan="6" class="px-4 py-8 text-center text-slate-400">Không có giao dịch nào</td></tr>';
+      if (!state.transactions.length) {
+        tbody.innerHTML = '<tr><td colspan="7" class="px-4 py-8 text-center text-slate-400">Không có giao dịch nào</td></tr>';
         return;
       }
-      tbody.innerHTML = txData.items.map(tx => {
+      tbody.innerHTML = state.transactions.map(tx => {
         const isInc = tx.tx_type === 'income';
+        const noteHtml = tx.note
+          ? '<div class="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">📝 ' + esc(tx.note) + '</div>'
+          : '';
+        const actionCell = ROLE === 'viewer'
+          ? ''
+          : '<td class="px-4 py-3 text-right whitespace-nowrap"><button onclick="openEditTx(' + tx.id + ')" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700">Sửa</button></td>';
         return \`
           <tr class="hover:bg-slate-50">
             <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">\${esc(tx.tx_time_str)}</td>
             <td class="px-4 py-3 text-xs font-medium">\${esc(tx.source_name || tx.source_id)}</td>
             <td class="px-4 py-3"><span class="px-2 py-0.5 rounded-full text-xs font-semibold \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span></td>
             <td class="px-4 py-3 font-medium text-slate-800">\${esc(tx.description || tx.title)}</td>
-            <td class="px-4 py-3 text-xs text-slate-500">\${esc(tx.detail)}</td>
+            <td class="px-4 py-3 text-xs text-slate-500"><div>\${esc(tx.detail)}</div>\${noteHtml}</td>
             <td class="px-4 py-3 text-right font-bold tabular-nums \${isInc ? 'text-emerald-600' : 'text-rose-600'}">\${isInc ? '+' : ''}\${fmtVND(tx.amount)}</td>
+            \${actionCell}
           </tr>
         \`;
       }).join('');
@@ -900,6 +1047,127 @@ export function renderAppHtml(initialContext = {}) {
     });
     document.getElementById('doughnut-mode-expense').addEventListener('click', () => { state.doughnutMode = 'expense'; renderCharts(); });
     document.getElementById('doughnut-mode-income').addEventListener('click', () => { state.doughnutMode = 'income'; renderCharts(); });
+
+
+    window.openEditTx = (id) => {
+      const tx = state.transactions.find(x => Number(x.id) === Number(id));
+      if (!tx) return;
+      document.getElementById('edit-tx-id').value = String(tx.id);
+      document.getElementById('edit-tx-type').value = tx.tx_type || 'expense';
+      document.getElementById('edit-tx-amount').value = String(Math.abs(Number(tx.amount || 0)));
+      document.getElementById('edit-tx-desc').value = tx.description || '';
+      document.getElementById('edit-tx-detail').value = tx.detail || '';
+      document.getElementById('edit-tx-note').value = tx.note || '';
+      document.getElementById('tx-edit-modal').classList.remove('hidden');
+    };
+
+    const closeEditModal = () => document.getElementById('tx-edit-modal').classList.add('hidden');
+    document.getElementById('btn-close-edit-modal').addEventListener('click', closeEditModal);
+    document.getElementById('btn-cancel-edit-modal').addEventListener('click', closeEditModal);
+
+    document.getElementById('tx-edit-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const id = document.getElementById('edit-tx-id').value;
+      try {
+        await api('/api/transactions/' + id, {
+          method: 'PATCH',
+          body: JSON.stringify({
+            tx_type: document.getElementById('edit-tx-type').value,
+            amount: Number(document.getElementById('edit-tx-amount').value || 0),
+            description: document.getElementById('edit-tx-desc').value,
+            detail: document.getElementById('edit-tx-detail').value,
+            note: document.getElementById('edit-tx-note').value,
+          }),
+        });
+        closeEditModal();
+        toast('Đã cập nhật giao dịch!');
+        await loadDashboard();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    document.getElementById('btn-delete-tx').addEventListener('click', async () => {
+      const id = document.getElementById('edit-tx-id').value;
+      if (!confirm('Xóa giao dịch này khỏi Dashboard?')) return;
+      try {
+        await api('/api/transactions/' + id, { method: 'DELETE' });
+        closeEditModal();
+        toast('Đã xóa giao dịch.');
+        await loadDashboard();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    const closeImportModal = () => document.getElementById('tx-import-modal').classList.add('hidden');
+    document.getElementById('btn-open-import').addEventListener('click', () => {
+      if (!state.sources.length) {
+        toast('Vui lòng thêm ít nhất 1 quỹ trước khi import.', true);
+        return;
+      }
+      document.getElementById('tx-import-modal').classList.remove('hidden');
+    });
+    document.getElementById('btn-close-import-modal').addEventListener('click', closeImportModal);
+
+    document.querySelectorAll('.imp-tab-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const t = btn.dataset.impTab;
+        document.getElementById('import-csv-form').classList.toggle('hidden', t !== 'csv');
+        document.getElementById('import-manual-form').classList.toggle('hidden', t !== 'manual');
+        document.querySelectorAll('.imp-tab-btn').forEach(b => {
+          const active = b.dataset.impTab === t;
+          b.className = active
+            ? 'imp-tab-btn px-3 py-1.5 rounded-lg text-xs font-semibold bg-indigo-50 text-indigo-700'
+            : 'imp-tab-btn px-3 py-1.5 rounded-lg text-xs font-medium text-slate-600 hover:bg-slate-100';
+        });
+      });
+    });
+
+    document.getElementById('import-csv-file').addEventListener('change', async (e) => {
+      const file = e.target.files?.[0];
+      if (!file) return;
+      const text = await file.text();
+      document.getElementById('import-csv-text').value = text;
+    });
+
+    document.getElementById('import-csv-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const sourceId = Number(document.getElementById('import-source-id').value);
+      const csvText = document.getElementById('import-csv-text').value.trim();
+      if (!csvText) { toast('Vui lòng chọn file hoặc dán nội dung CSV.', true); return; }
+      try {
+        const res = await api('/api/transactions/import', {
+          method: 'POST',
+          body: JSON.stringify({ source_id: sourceId, csv_text: csvText }),
+        });
+        document.getElementById('import-csv-form').reset();
+        closeImportModal();
+        toast('Đã import ' + res.inserted_count + ' giao dịch (bỏ qua ' + res.skipped_duplicates + ' trùng).');
+        await loadDashboard();
+      } catch (err) { toast(err.message, true); }
+    });
+
+    document.getElementById('import-manual-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const sourceId = Number(document.getElementById('import-source-id').value);
+      try {
+        const res = await api('/api/transactions/import', {
+          method: 'POST',
+          body: JSON.stringify({
+            source_id: sourceId,
+            transactions: [{
+              tx_time_str: document.getElementById('manual-time').value.trim(),
+              tx_type: document.getElementById('manual-type').value,
+              amount: Number(document.getElementById('manual-amount').value || 0),
+              description: document.getElementById('manual-desc').value.trim(),
+              detail: document.getElementById('manual-detail').value.trim(),
+              note: document.getElementById('manual-note').value.trim(),
+            }],
+          }),
+        });
+        document.getElementById('import-manual-form').reset();
+        closeImportModal();
+        toast(res.inserted_count > 0 ? 'Đã thêm giao dịch!' : 'Giao dịch đã tồn tại (trùng lặp).');
+        await loadDashboard();
+      } catch (err) { toast(err.message, true); }
+    });
 
     if (INITIAL_CONTEXT.error || !TOKEN) {
       showLoginView(INITIAL_CONTEXT.error);

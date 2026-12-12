@@ -60,6 +60,7 @@ export async function ensureSchema(db) {
           tx_timestamp INTEGER NOT NULL,
           is_refund INTEGER NOT NULL DEFAULT 0,
           notified INTEGER NOT NULL DEFAULT 0,
+          note TEXT,
           created_at INTEGER NOT NULL DEFAULT (unixepoch()),
           FOREIGN KEY (source_id) REFERENCES cake_sources(id) ON DELETE CASCADE,
           UNIQUE (source_id, tx_hash)
@@ -101,6 +102,12 @@ export async function ensureSchema(db) {
       }
       if (!colNames.has('notify_enabled')) {
         await db.prepare(`ALTER TABLE cake_sources ADD COLUMN notify_enabled INTEGER NOT NULL DEFAULT 1`).run();
+      }
+
+      const { results: txCols } = await db.prepare(`PRAGMA table_info(transactions)`).all();
+      const txColNames = new Set((txCols || []).map((c) => c.name));
+      if (!txColNames.has('note')) {
+        await db.prepare(`ALTER TABLE transactions ADD COLUMN note TEXT`).run();
       }
     } catch (err) {
       schemaReadyPromise = null;
@@ -363,9 +370,9 @@ export async function insertTransactionsBatch(db, sourceId, chatId, transactions
   const stmt = db.prepare(`
     INSERT OR IGNORE INTO transactions (
       source_id, chat_id, tx_hash, title, description, detail,
-      amount, tx_type, tx_time_str, tx_timestamp, is_refund, notified
+      amount, tx_type, tx_time_str, tx_timestamp, is_refund, notified, note
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
   `);
 
   const inserted = [];
@@ -384,7 +391,8 @@ export async function insertTransactionsBatch(db, sourceId, chatId, transactions
         tx.txTimeStr,
         Math.trunc(Number(tx.txTimestamp)),
         tx.isRefund ? 1 : 0,
-        markNotified ? 1 : 0
+        markNotified ? 1 : 0,
+        tx.note || null
       )
     );
     const results = await db.batch(stmts);
@@ -555,4 +563,78 @@ export async function updateSourceSettingsAdmin(db, sourceId, {
 
 export async function deleteCakeSourceAdmin(db, sourceId) {
   return await db.prepare(`DELETE FROM cake_sources WHERE id = ?`).bind(Number(sourceId)).run();
+}
+
+export async function getTransactionById(db, txId, chatId = null) {
+  if (chatId !== null) {
+    return await db
+      .prepare(`SELECT * FROM transactions WHERE id = ? AND chat_id = ?`)
+      .bind(Number(txId), String(chatId))
+      .first();
+  }
+  return await db
+    .prepare(`SELECT * FROM transactions WHERE id = ?`)
+    .bind(Number(txId))
+    .first();
+}
+
+export async function updateTransaction(db, txId, chatId, {
+  description,
+  detail,
+  note,
+  txType,
+  amount,
+}) {
+  const fields = [];
+  const params = [];
+
+  if (description !== undefined) {
+    fields.push('description = ?');
+    params.push(description === null ? null : String(description).trim());
+  }
+  if (detail !== undefined) {
+    fields.push('detail = ?');
+    params.push(detail === null ? null : String(detail).trim());
+  }
+  if (note !== undefined) {
+    const cleanNote = note === null ? null : String(note).trim();
+    fields.push('note = ?');
+    params.push(cleanNote || null);
+  }
+  if (txType !== undefined && ['income', 'expense'].includes(txType)) {
+    fields.push('tx_type = ?');
+    params.push(txType);
+    fields.push('title = ?');
+    params.push(txType === 'income' ? 'Nhận tiền' : 'Chuyển tiền');
+  }
+  if (amount !== undefined && Number.isFinite(Number(amount))) {
+    const absAmt = Math.abs(Math.trunc(Number(amount)));
+    const finalAmt = txType === 'expense' ? -absAmt : txType === 'income' ? absAmt : Math.trunc(Number(amount));
+    fields.push('amount = ?');
+    params.push(finalAmt);
+  }
+
+  if (!fields.length) return null;
+
+  params.push(Number(txId));
+  let sql = `UPDATE transactions SET ${fields.join(', ')} WHERE id = ?`;
+  if (chatId !== null) {
+    sql += ' AND chat_id = ?';
+    params.push(String(chatId));
+  }
+  sql += ' RETURNING *;';
+  return await db.prepare(sql).bind(...params).first();
+}
+
+export async function deleteTransaction(db, txId, chatId = null) {
+  if (chatId !== null) {
+    return await db
+      .prepare(`DELETE FROM transactions WHERE id = ? AND chat_id = ?`)
+      .bind(Number(txId), String(chatId))
+      .run();
+  }
+  return await db
+    .prepare(`DELETE FROM transactions WHERE id = ?`)
+    .bind(Number(txId))
+    .run();
 }

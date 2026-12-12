@@ -12,6 +12,8 @@ import {
   parseInitialStatementHtml,
   parseCakeTime,
   computeTxHash,
+  parseFlexibleTime,
+  parseCsvImport,
 } from '../src/cake/parser.js';
 import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
 import { generateCsvString } from '../src/api/analytics.js';
@@ -166,4 +168,25 @@ test('9. Public Viewer Token giữ nguyên source_id và share version (sv)', as
   assert.equal(ok.payload.chat_id, 'all');
   assert.equal(ok.payload.source_id, '3');
   assert.equal(ok.payload.sv, 2);
+});
+test('10. parseFlexibleTime và parseCsvImport phân tích CSV giao dịch cũ & ghi chú', () => {
+  const t1 = parseFlexibleTime('2026-11-01');
+  assert.equal(t1.txTimeStr, '01/11/2026, 00:00');
+  assert.ok(t1.txTimestamp > 0);
+
+  const csv = [
+    '\uFEFFID,Thời gian,Quỹ,Loại giao dịch,Số tiền (VND),Đối tác / Mô tả,Nội dung chi tiết,Ghi chú',
+    '1,"01/11/2026, 09:30",Quỹ chung,Thu,500000,NGUYEN VAN A,"Đóng quỹ, tháng 11",Đã đối soát',
+    '2,"02/11/2026, 14:15",Quỹ chung,Chi,-120000,CAFE ABC,Mua nước,Team meeting',
+  ].join('\r\n');
+
+  const items = parseCsvImport(csv);
+  assert.equal(items.length, 2);
+  assert.equal(items[0].txType, 'income');
+  assert.equal(items[0].amount, 500000);
+  assert.equal(items[0].detail, 'Đóng quỹ, tháng 11');
+  assert.equal(items[0].note, 'Đã đối soát');
+  assert.equal(items[1].txType, 'expense');
+  assert.equal(items[1].amount, -120000);
+  assert.equal(items[1].note, 'Team meeting');
 });

@@ -1,6 +1,6 @@
 // src/index.js
 
-import { extractEncodedId, fetchCakeStatement } from './cake/parser.js';
+import { extractEncodedId, fetchCakeStatement, parseFlexibleTime, parseCsvImport, computeTxHash } from './cake/parser.js';
 import {
   ensureSchema,
   upsertCakeSource,
@@ -19,6 +19,10 @@ import {
   getTransactionsForExport,
   getSetting,
   setSetting,
+  insertTransactionsBatch,
+  getTransactionById,
+  updateTransaction,
+  deleteTransaction,
 } from './db/queries.js';
 import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
@@ -461,6 +465,125 @@ export default {
 
       if (pathname === '/api/transactions' && request.method === 'GET') {
         return handleGetTransactions(request, env, auth);
+      }
+
+      if (pathname === '/api/transactions/import' && request.method === 'POST') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền import.' }, 403);
+        try {
+          const body = await request.json();
+          const sourceId = Number(body?.source_id);
+          if (!sourceId) return json({ error: 'Vui lòng chọn quỹ cần import.' }, 400);
+
+          const source = isAdmin
+            ? await getSourceByIdAdmin(env.DB, sourceId)
+            : await getSourceById(env.DB, sourceId, auth.chat_id);
+          if (!source) return json({ error: 'Không tìm thấy quỹ.' }, 404);
+
+          let rawItems = [];
+          if (body.csv_text && String(body.csv_text).trim()) {
+            rawItems = parseCsvImport(String(body.csv_text));
+          } else if (Array.isArray(body.transactions)) {
+            rawItems = body.transactions;
+          } else {
+            return json({ error: 'Thiếu dữ liệu giao dịch hoặc CSV.' }, 400);
+          }
+
+          if (!rawItems.length) {
+            return json({ error: 'Không có giao dịch hợp lệ để import.' }, 400);
+          }
+          if (rawItems.length > 500) {
+            return json({ error: 'Mỗi lần import tối đa 500 giao dịch.' }, 400);
+          }
+
+          const normalized = [];
+          for (const item of rawItems) {
+            const rawAmt = Number(String(item.amount ?? '').replace(/[^\d-]/g, ''));
+            if (!Number.isFinite(rawAmt) || rawAmt === 0) continue;
+            const txType = item.txType || item.tx_type || (rawAmt < 0 ? 'expense' : 'income');
+            if (!['income', 'expense'].includes(txType)) continue;
+            const absAmt = Math.abs(Math.trunc(rawAmt));
+            const signedAmt = txType === 'expense' ? -absAmt : absAmt;
+
+            let txTimeStr = item.txTimeStr;
+            let txTimestamp = item.txTimestamp;
+            if (!txTimeStr || !txTimestamp) {
+              const parsedTime = parseFlexibleTime(item.tx_time_str || item.txTimeStr);
+              txTimeStr = parsedTime.txTimeStr;
+              txTimestamp = parsedTime.txTimestamp;
+            }
+
+            const title = item.title || (txType === 'income' ? 'Nhận tiền' : 'Chuyển tiền');
+            const description = String(item.description || '').trim();
+            const detail = String(item.detail || '').trim();
+            const note = String(item.note || '').trim();
+
+            const txHash = await computeTxHash({
+              sourceId: source.id,
+              txTimestamp,
+              amount: signedAmt,
+              txType,
+              title,
+              description,
+              detail,
+            });
+
+            normalized.push({
+              txHash,
+              title,
+              description,
+              detail,
+              note,
+              amount: signedAmt,
+              txType,
+              txTimeStr,
+              txTimestamp,
+              isRefund: false,
+            });
+          }
+
+          if (!normalized.length) {
+            return json({ error: 'Không có giao dịch hợp lệ sau khi kiểm tra.' }, 400);
+          }
+
+          const inserted = await insertTransactionsBatch(env.DB, source.id, source.chat_id, normalized, true);
+          return json({
+            ok: true,
+            total_received: normalized.length,
+            inserted_count: inserted.length,
+            skipped_duplicates: normalized.length - inserted.length,
+          });
+        } catch (err) {
+          return json({ error: err?.message || 'Lỗi import giao dịch.' }, 400);
+        }
+      }
+
+      const txItemMatch = pathname.match(/^\/api\/transactions\/(\d+)$/);
+      if (txItemMatch) {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền chỉnh sửa.' }, 403);
+        const txId = Number(txItemMatch[1]);
+        const existing = await getTransactionById(env.DB, txId, isAdmin ? null : auth.chat_id);
+        if (!existing) return json({ error: 'Không tìm thấy giao dịch.' }, 404);
+
+        if (request.method === 'PATCH') {
+          try {
+            const body = await request.json();
+            const updated = await updateTransaction(env.DB, txId, isAdmin ? null : auth.chat_id, {
+              description: body.description,
+              detail: body.detail,
+              note: body.note,
+              txType: body.tx_type,
+              amount: body.amount,
+            });
+            return json({ ok: true, transaction: updated });
+          } catch (err) {
+            return json({ error: err?.message || 'Không thể cập nhật giao dịch.' }, 400);
+          }
+        }
+
+        if (request.method === 'DELETE') {
+          await deleteTransaction(env.DB, txId, isAdmin ? null : auth.chat_id);
+          return json({ ok: true });
+        }
       }
       if (pathname === '/api/analytics' && request.method === 'GET') {
         return handleGetAnalytics(request, env, auth);

@@ -76,9 +76,9 @@ function buildFilterQuery(searchParams, auth, tableAlias = 't') {
   if (q) {
     const pattern = `%${escapeLike(q.toLowerCase())}%`;
     conditions.push(
-      `(LOWER(COALESCE(${prefix}description, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(${prefix}detail, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(${prefix}title, '')) LIKE ? ESCAPE '\\')`
+      `(LOWER(COALESCE(${prefix}description, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(${prefix}detail, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(${prefix}title, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(${prefix}note, '')) LIKE ? ESCAPE '\\')`
     );
-    params.push(pattern, pattern, pattern);
+    params.push(pattern, pattern, pattern, pattern);
   }
 
   return {
@@ -105,6 +105,7 @@ export function generateCsvString(rows) {
     'Số tiền (VND)',
     'Đối tác / Mô tả',
     'Nội dung chi tiết',
+    'Ghi chú',
   ];
 
   const lines = [headers.map(escapeCsvCell).join(',')];
@@ -120,6 +121,7 @@ export function generateCsvString(rows) {
         row.amount,
         row.description,
         row.detail,
+        row.note || '',
       ]
         .map(escapeCsvCell)
         .join(',')
@@ -160,7 +162,7 @@ export async function handleGetTransactions(request, env, auth) {
     const listStmt = env.DB.prepare(
       `SELECT
          t.id, t.source_id, s.alias_name AS source_name,
-         t.tx_type, t.amount, t.title, t.description, t.detail,
+         t.tx_type, t.amount, t.title, t.description, t.detail, t.note,
          t.tx_time_str, t.tx_timestamp, t.is_refund
        FROM transactions t
        LEFT JOIN cake_sources s ON s.id = t.source_id
@@ -314,7 +316,7 @@ export async function handleExportCsv(request, env, auth) {
     const { results } = await env.DB.prepare(
       `SELECT
          t.id, t.tx_time_str, t.source_id, s.alias_name AS source_name,
-         t.tx_type, t.amount, t.description, t.detail
+         t.tx_type, t.amount, t.description, t.detail, t.note
        FROM transactions t
        LEFT JOIN cake_sources s ON s.id = t.source_id
        WHERE ${whereSql}

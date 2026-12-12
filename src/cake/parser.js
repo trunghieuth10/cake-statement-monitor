@@ -335,3 +335,156 @@ export async function fetchCakeStatement(encodedIdOrUrl, options = {}) {
     hasMore: Boolean(nextPage) && !stoppedEarly,
   };
 }
+
+export function parseFlexibleTime(input) {
+  const raw = String(input || '').trim();
+  if (!raw) throw new Error('Thiếu thời gian giao dịch.');
+
+  // 1. Try standard Cake format: DD/MM/YYYY, HH:mm(:ss)
+  try {
+    const parsed = parseCakeTime(raw);
+    const pad = (n) => String(n).padStart(2, '0');
+    const vn = new Date(parsed.timestamp + 7 * 3600 * 1000);
+    const txTimeStr = `${pad(vn.getUTCDate())}/${pad(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}, ${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}`;
+    return { txTimeStr, txTimestamp: parsed.timestampSec };
+  } catch {}
+
+  // 2. Try DD/MM/YYYY (no time)
+  const dmY = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (dmY) {
+    return parseFlexibleTime(`${dmY[1].padStart(2, '0')}/${dmY[2].padStart(2, '0')}/${dmY[3]}, 00:00`);
+  }
+
+  // 3. Try YYYY-MM-DD or YYYY-MM-DDTHH:mm(:ss) or YYYY-MM-DD HH:mm(:ss)
+  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (isoMatch) {
+    const [, y, m, d, hh = '00', mm = '00', ss = '00'] = isoMatch;
+    const ms = Date.parse(`${y}-${m}-${d}T${hh}:${mm}:${ss}+07:00`);
+    if (!Number.isNaN(ms)) {
+      return {
+        txTimeStr: `${d}/${m}/${y}, ${hh}:${mm}`,
+        txTimestamp: Math.floor(ms / 1000),
+      };
+    }
+  }
+
+  const fallbackMs = Date.parse(raw);
+  if (!Number.isNaN(fallbackMs)) {
+    const vn = new Date(fallbackMs + 7 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return {
+      txTimeStr: `${pad(vn.getUTCDate())}/${pad(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}, ${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}`,
+      txTimestamp: Math.floor(fallbackMs / 1000),
+    };
+  }
+
+  throw new Error(`Không nhận diện được định dạng thời gian: "${raw}"`);
+}
+
+function splitCsvLines(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  const clean = String(text || '').replace(/^\uFEFF/, '');
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    const next = clean[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(cell.trim());
+        cell = '';
+      } else if (ch === '\r' && next === '\n') {
+        row.push(cell.trim());
+        rows.push(row);
+        row = [];
+        cell = '';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        row.push(cell.trim());
+        rows.push(row);
+        row = [];
+        cell = '';
+      } else {
+        cell += ch;
+      }
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell.trim());
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((c) => c !== ''));
+}
+
+export function parseCsvImport(csvText) {
+  const rows = splitCsvLines(csvText);
+  if (rows.length < 2) {
+    throw new Error('File CSV cần có ít nhất 1 dòng tiêu đề và 1 dòng dữ liệu.');
+  }
+
+  const headers = rows[0].map((h) => h.toLowerCase());
+  const findCol = (keywords) => headers.findIndex((h) => keywords.some((k) => h.includes(k)));
+
+  const colTime = findCol(['thời gian', 'thoi gian', 'time', 'date', 'ngày', 'ngay']);
+  const colType = findCol(['loại', 'loai', 'type']);
+  const colAmount = findCol(['số tiền', 'so tien', 'amount', 'tiền', 'tien']);
+  const colDesc = findCol(['đối tác', 'doi tac', 'mô tả', 'mo ta', 'description', 'title']);
+  const colDetail = findCol(['nội dung', 'noi dung', 'detail']);
+  const colNote = findCol(['ghi chú', 'ghi chu', 'note']);
+
+  if (colTime === -1 || colAmount === -1) {
+    throw new Error('CSV thiếu cột bắt buộc ("Thời gian" và "Số tiền").');
+  }
+
+  const items = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const rawTime = r[colTime] || '';
+    const rawAmt = (r[colAmount] || '').replace(/[^\d-]/g, '');
+    if (!rawTime || !rawAmt) continue;
+
+    const numAmt = Number.parseInt(rawAmt, 10);
+    if (!Number.isFinite(numAmt) || numAmt === 0) continue;
+
+    const rawType = colType >= 0 ? (r[colType] || '').toLowerCase() : '';
+    let txType;
+    if (rawType.includes('thu') || rawType.includes('income') || rawType === '+') {
+      txType = 'income';
+    } else if (rawType.includes('chi') || rawType.includes('expense') || rawType === '-') {
+      txType = 'expense';
+    } else {
+      txType = numAmt < 0 ? 'expense' : 'income';
+    }
+
+    const absAmt = Math.abs(numAmt);
+    const signedAmt = txType === 'expense' ? -absAmt : absAmt;
+    const { txTimeStr, txTimestamp } = parseFlexibleTime(rawTime);
+
+    items.push({
+      txTimeStr,
+      txTimestamp,
+      txType,
+      amount: signedAmt,
+      title: txType === 'income' ? 'Nhận tiền' : 'Chuyển tiền',
+      description: colDesc >= 0 ? (r[colDesc] || '') : '',
+      detail: colDetail >= 0 ? (r[colDetail] || '') : '',
+      note: colNote >= 0 ? (r[colNote] || '') : '',
+      isRefund: false,
+    });
+  }
+
+  return items;
+}
