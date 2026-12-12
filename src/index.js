@@ -62,20 +62,45 @@ function generateRandomPassword(length = 12) {
 }
 
 async function getOrInitAdminPassword(env) {
+  const stored = await getSetting(env.DB, 'admin_password');
+  if (stored) {
+    return { password: stored, fromEnv: false };
+  }
   if (env.ADMIN_PASSWORD && String(env.ADMIN_PASSWORD).trim()) {
     return { password: String(env.ADMIN_PASSWORD).trim(), fromEnv: true };
   }
-  let stored = await getSetting(env.DB, 'admin_password');
-  if (!stored) {
-    stored = generateRandomPassword(12);
-    await setSetting(env.DB, 'admin_password', stored);
+  const generated = generateRandomPassword(12);
+  await setSetting(env.DB, 'admin_password', generated);
+  return { password: generated, fromEnv: false };
+}
+
+async function getShareVersion(db) {
+  const v = await getSetting(db, 'public_share_version');
+  const num = Number.parseInt(v || '1', 10);
+  return Number.isFinite(num) && num >= 1 ? num : 1;
+}
+
+async function bumpShareVersion(db) {
+  const next = (await getShareVersion(db)) + 1;
+  await setSetting(db, 'public_share_version', String(next));
+  return next;
+}
+
+async function verifyActiveToken(token, env) {
+  const verified = await verifyMagicToken(token, env.AUTH_SECRET);
+  if (!verified.valid) return verified;
+  if (verified.payload?.role === 'viewer') {
+    const currentSv = await getShareVersion(env.DB);
+    if (Number(verified.payload.sv || 1) !== currentSv) {
+      return { valid: false, error: 'Liên kết chia sẻ đã bị thu hồi.' };
+    }
   }
-  return { password: stored, fromEnv: false };
+  return verified;
 }
 
 async function authenticateApi(request, env) {
   const token = extractTokenFromRequest(request);
-  const verified = await verifyMagicToken(token, env.AUTH_SECRET);
+  const verified = await verifyActiveToken(token, env);
   if (!verified.valid) return null;
   return verified.payload;
 }
@@ -163,16 +188,17 @@ export default {
       const token = url.searchParams.get('token');
       let initialContext = {};
       if (token) {
-        const verified = await verifyMagicToken(token, env.AUTH_SECRET);
+        const verified = await verifyActiveToken(token, env);
         if (verified.valid) {
           initialContext = {
             token,
             chatTitle: verified.payload.chat_title,
             chatType: verified.payload.chat_type,
             role: verified.payload.role || 'chat',
+            lockedSourceId: verified.payload.source_id || 'all',
           };
         } else {
-          initialContext = { error: 'Liên kết đăng nhập đã hết hạn hoặc không hợp lệ.' };
+          initialContext = { error: verified.error === 'Liên kết chia sẻ đã bị thu hồi.' ? verified.error : 'Liên kết đăng nhập đã hết hạn hoặc không hợp lệ.' };
         }
       }
 
@@ -230,12 +256,112 @@ export default {
       const auth = await authenticateApi(request, env);
       if (!auth) return json({ error: 'Unauthorized' }, 401);
       const isAdmin = auth.role === 'admin';
+      const isViewer = auth.role === 'viewer';
+
+      if (pathname === '/api/auth/change-password' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền đổi mật khẩu.' }, 403);
+        try {
+          const body = await request.json();
+          const currentPassword = String(body?.current_password || '');
+          const newPassword = String(body?.new_password || '');
+          if (!currentPassword || !newPassword) {
+            return json({ error: 'Vui lòng nhập đầy đủ mật khẩu hiện tại và mật khẩu mới.' }, 400);
+          }
+          if (newPassword.length < 6) {
+            return json({ error: 'Mật khẩu mới phải có ít nhất 6 ký tự.' }, 400);
+          }
+          const { password } = await getOrInitAdminPassword(env);
+          if (!timingSafeEqual(currentPassword, password)) {
+            return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
+          }
+          await setSetting(env.DB, 'admin_password', newPassword);
+          await setSetting(env.DB, 'admin_logged_in', '1');
+          return json({ ok: true });
+        } catch {
+          return json({ error: 'Yêu cầu đổi mật khẩu không hợp lệ.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/share' && request.method === 'POST') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền tạo link chia sẻ.' }, 403);
+        try {
+          const body = await request.json();
+          const rawSource = body?.source_id ? String(body.source_id).trim() : 'all';
+          const ttlDays = Math.min(365, Math.max(1, Math.trunc(Number(body?.ttl_days || 7))));
+          let targetTitle = 'Public Dashboard (Chỉ xem)';
+
+          if (rawSource !== 'all') {
+            const sid = Number(rawSource);
+            if (!Number.isFinite(sid) || sid <= 0) {
+              return json({ error: 'Quỹ không hợp lệ.' }, 400);
+            }
+            const src = isAdmin
+              ? await getSourceByIdAdmin(env.DB, sid)
+              : await getSourceById(env.DB, sid, auth.chat_id);
+            if (!src) return json({ error: 'Không tìm thấy quỹ.' }, 404);
+            targetTitle = `Public: ${src.alias_name || src.encoded_id}`;
+          }
+
+          const sv = await getShareVersion(env.DB);
+          const token = await signMagicToken(
+            {
+              role: 'viewer',
+              chat_id: isAdmin ? 'all' : auth.chat_id,
+              source_id: rawSource,
+              chat_type: 'public',
+              chat_title: targetTitle,
+              sv,
+            },
+            env.AUTH_SECRET,
+            ttlDays * 86400
+          );
+          const shareUrl = `${url.origin}/?token=${encodeURIComponent(token)}`;
+          return json({ ok: true, share_url: shareUrl, expires_in_days: ttlDays });
+        } catch {
+          return json({ error: 'Không thể tạo liên kết chia sẻ.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/share/revoke' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền thu hồi liên kết chia sẻ.' }, 403);
+        const shareVersion = await bumpShareVersion(env.DB);
+        return json({ ok: true, share_version: shareVersion });
+      }
 
       if (pathname === '/api/sources' && request.method === 'GET') {
+        if (isViewer) {
+          let list = [];
+          if (auth.source_id && auth.source_id !== 'all') {
+            const one = await getSourceByIdAdmin(env.DB, Number(auth.source_id));
+            if (one && (String(auth.chat_id) === 'all' || String(one.chat_id) === String(auth.chat_id))) {
+              list = [one];
+            }
+          } else if (String(auth.chat_id) === 'all') {
+            list = await getAllSources(env.DB);
+          } else {
+            list = await getSourcesByChat(env.DB, auth.chat_id);
+          }
+          const safeItems = list.map((s) => ({
+            id: s.id,
+            alias_name: s.alias_name,
+            balance: s.balance,
+            total_income: s.total_income,
+            total_expense: s.total_expense,
+            last_scan_at: s.last_scan_at,
+            is_active: s.is_active,
+            backfill_done: s.backfill_done,
+          }));
+          return json({ items: safeItems });
+        }
+
         const items = isAdmin
           ? await getAllSources(env.DB)
           : await getSourcesByChat(env.DB, auth.chat_id);
         return json({ items });
+      }
+
+      if (isViewer && !['/api/transactions', '/api/analytics', '/api/export/csv'].includes(pathname)) {
+        return json({ error: 'Chế độ chỉ xem (Public Dashboard) không có quyền chỉnh sửa.' }, 403);
       }
 
       if (pathname === '/api/sources' && request.method === 'POST') {

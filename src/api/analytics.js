@@ -31,20 +31,24 @@ function buildFilterQuery(searchParams, auth, tableAlias = 't') {
   const prefix = tableAlias ? `${tableAlias}.` : '';
   const conditions = [];
   const params = [];
-  if (auth?.role !== 'admin') {
-    conditions.push(`${prefix}chat_id = ?`);
-    params.push(String(auth.chat_id));
-  } else {
-    const filterChat = searchParams.get('chat_id')?.trim();
+  const isAllChatsViewer = auth?.role === 'viewer' && String(auth?.chat_id) === 'all';
+  if (auth?.role === 'admin' || isAllChatsViewer) {
+    const filterChat = auth?.role === 'admin' ? searchParams.get('chat_id')?.trim() : null;
     if (filterChat && filterChat !== 'all') {
       conditions.push(`${prefix}chat_id = ?`);
       params.push(filterChat);
     } else {
       conditions.push('1 = 1');
     }
+  } else {
+    conditions.push(`${prefix}chat_id = ?`);
+    params.push(String(auth.chat_id));
   }
 
-  const sourceId = searchParams.get('source_id')?.trim();
+  const lockedSource = auth?.role === 'viewer' && auth?.source_id && auth.source_id !== 'all'
+    ? String(auth.source_id)
+    : null;
+  const sourceId = lockedSource || searchParams.get('source_id')?.trim();
   if (sourceId && sourceId !== 'all') {
     conditions.push(`${prefix}source_id = ?`);
     params.push(Number(sourceId));
@@ -200,11 +204,15 @@ export async function handleGetAnalytics(request, env, auth) {
        WHERE ${whereSql}`
     ).bind(...params);
 
-    const sourceId = searchParams.get('source_id')?.trim();
+    const lockedSource = auth?.role === 'viewer' && auth?.source_id && auth.source_id !== 'all'
+      ? String(auth.source_id)
+      : null;
+    const sourceId = lockedSource || searchParams.get('source_id')?.trim();
     const hasSource = sourceId && sourceId !== 'all';
+    const isAllChatsViewer = auth?.role === 'viewer' && String(auth?.chat_id) === 'all';
     let balanceSql = 'SELECT COALESCE(SUM(balance), 0) AS current_balance FROM cake_sources WHERE 1 = 1';
     const balanceParams = [];
-    if (auth?.role !== 'admin') {
+    if (auth?.role !== 'admin' && !isAllChatsViewer) {
       balanceSql += ' AND chat_id = ?';
       balanceParams.push(String(auth.chat_id));
     }

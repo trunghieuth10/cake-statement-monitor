@@ -50,6 +50,12 @@ export async function signMagicToken(payload, secret, ttlSeconds = 86400) {
     chat_title: payload.chat_title || '',
     exp: typeof payload.exp === 'number' ? payload.exp : now + ttlSeconds,
   };
+  if (payload.source_id !== undefined && payload.source_id !== null) {
+    normalizedPayload.source_id = String(payload.source_id);
+  }
+  if (payload.sv !== undefined && payload.sv !== null) {
+    normalizedPayload.sv = Number(payload.sv);
+  }
 
   const payloadBytes = textEncoder.encode(JSON.stringify(normalizedPayload));
   const encodedPayload = bytesToBase64Url(payloadBytes);

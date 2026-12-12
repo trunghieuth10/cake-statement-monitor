@@ -146,3 +146,24 @@ test('8. shouldNotifyTx & isSourceDueForScan kiểm tra notify_enabled và scan_
   assert.equal(isSourceDueForScan({ is_active: 1, scan_interval_minutes: 10, last_scan_at: now - 590 }, now), true);
   assert.equal(isSourceDueForScan({ is_active: 0, scan_interval_minutes: 1, last_scan_at: now - 9999 }, now), false);
 });
+test('9. Public Viewer Token giữ nguyên source_id và share version (sv)', async () => {
+  const secret = 'test-secret-key-2026';
+  const token = await signMagicToken(
+    {
+      role: 'viewer',
+      chat_id: 'all',
+      source_id: '3',
+      chat_type: 'public',
+      chat_title: 'Public: Quỹ Chung',
+      sv: 2,
+    },
+    secret,
+    86400
+  );
+  const ok = await verifyMagicToken(token, secret);
+  assert.equal(ok.valid, true);
+  assert.equal(ok.payload.role, 'viewer');
+  assert.equal(ok.payload.chat_id, 'all');
+  assert.equal(ok.payload.source_id, '3');
+  assert.equal(ok.payload.sv, 2);
+});

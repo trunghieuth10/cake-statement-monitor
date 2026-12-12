@@ -226,7 +226,8 @@ export function renderAppHtml(initialContext = {}) {
 
       <!-- TAB 2: SETTINGS -->
       <section id="tab-settings" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div class="lg:col-span-5 bg-white border border-slate-200 rounded-2xl p-6">
+        <div class="lg:col-span-5 space-y-6">
+        <div class="bg-white border border-slate-200 rounded-2xl p-6">
           <h2 id="fund-form-title" class="text-base font-bold text-slate-900 mb-4">Thêm link sao kê Cake mới</h2>
           <form id="fund-form" class="space-y-4">
             <input type="hidden" id="fund-edit-id" value="" />
@@ -273,6 +274,70 @@ export function renderAppHtml(initialContext = {}) {
           </form>
         </div>
 
+        <!-- Share Public Dashboard -->
+        <div id="public-share-card" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+          <div>
+            <h2 class="text-base font-bold text-slate-900">Chia sẻ Public Dashboard (Chỉ xem)</h2>
+            <p class="text-xs text-slate-500 mt-1">Tạo liên kết chỉ xem cho người khác theo dõi sao kê mà không thể chỉnh sửa hay cấu hình quỹ.</p>
+          </div>
+          <div class="grid grid-cols-2 gap-3">
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Phạm vi quỹ</label>
+              <select id="share-source" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+                <option value="all">Tất cả các quỹ</option>
+              </select>
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Thời hạn</label>
+              <select id="share-ttl" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+                <option value="1">24 giờ</option>
+                <option value="7" selected>7 ngày</option>
+                <option value="30">30 ngày</option>
+                <option value="365">1 năm</option>
+              </select>
+            </div>
+          </div>
+          <div class="flex gap-2">
+            <button id="btn-create-share" type="button" class="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition">
+              Tạo link chia sẻ
+            </button>
+            <button id="btn-revoke-share" type="button" class="hidden py-2.5 px-3.5 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold transition">
+              Thu hồi link cũ
+            </button>
+          </div>
+          <div id="share-result-wrap" class="hidden space-y-2 pt-1">
+            <div class="flex gap-2">
+              <input id="share-url-output" type="text" readonly class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-700" />
+              <button id="btn-copy-share" type="button" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
+                Copy
+              </button>
+            </div>
+          </div>
+        </div>
+
+        <!-- Change Admin Password -->
+        <div id="admin-password-card" class="hidden bg-white border border-slate-200 rounded-2xl p-6">
+          <h2 class="text-base font-bold text-slate-900 mb-4">Đổi mật khẩu Admin</h2>
+          <form id="change-password-form" class="space-y-3">
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Mật khẩu hiện tại</label>
+              <input id="pw-current" type="password" required autocomplete="current-password" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Mật khẩu mới (tối thiểu 6 ký tự)</label>
+              <input id="pw-new" type="password" required minlength="6" autocomplete="new-password" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm" />
+            </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Nhập lại mật khẩu mới</label>
+              <input id="pw-confirm" type="password" required minlength="6" autocomplete="new-password" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm" />
+            </div>
+            <button type="submit" id="btn-change-password" class="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-semibold transition">
+              Cập nhật mật khẩu
+            </button>
+          </form>
+        </div>
+        </div>
+
         <div class="lg:col-span-7 bg-white border border-slate-200 rounded-2xl p-6">
           <h2 class="text-base font-bold text-slate-900 mb-4">Danh sách quỹ đang theo dõi</h2>
           <div id="sources-list" class="space-y-3"></div>
@@ -288,12 +353,14 @@ export function renderAppHtml(initialContext = {}) {
     let ROLE = INITIAL_CONTEXT.role || sessionStorage.getItem('cake_role') || 'chat';
     let CHAT_TITLE = INITIAL_CONTEXT.chatTitle || sessionStorage.getItem('cake_title') || 'Telegram User';
     let CHAT_TYPE = INITIAL_CONTEXT.chatType || sessionStorage.getItem('cake_chat_type') || 'private';
+    let LOCKED_SOURCE_ID = INITIAL_CONTEXT.lockedSourceId || sessionStorage.getItem('cake_locked_source') || 'all';
 
     if (urlParams.get('token') && INITIAL_CONTEXT.token) {
       sessionStorage.setItem('cake_token', TOKEN);
       sessionStorage.setItem('cake_role', ROLE);
       sessionStorage.setItem('cake_title', CHAT_TITLE);
       sessionStorage.setItem('cake_chat_type', CHAT_TYPE);
+      sessionStorage.setItem('cake_locked_source', LOCKED_SOURCE_ID);
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
@@ -369,14 +436,37 @@ export function renderAppHtml(initialContext = {}) {
       document.getElementById('app-shell').classList.remove('hidden');
       document.getElementById('header-user-name').textContent = CHAT_TITLE;
       const badge = document.getElementById('header-chat-badge');
-      if (ROLE === 'admin') {
+      const settingsTabBtn = document.querySelector('[data-tab="settings"]');
+      const scanAllBtn = document.getElementById('btn-scan-all');
+      const logoutBtn = document.getElementById('btn-logout');
+
+      if (ROLE === 'viewer') {
+        badge.textContent = 'Public (Chỉ xem)';
+        badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
+        settingsTabBtn.classList.add('hidden');
+        scanAllBtn.classList.add('hidden');
+        logoutBtn.classList.add('hidden');
+        document.getElementById('fund-chat-id-wrap').classList.add('hidden');
+        document.getElementById('admin-password-card').classList.add('hidden');
+        document.getElementById('btn-revoke-share').classList.add('hidden');
+      } else if (ROLE === 'admin') {
         badge.textContent = 'Admin';
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200';
+        settingsTabBtn.classList.remove('hidden');
+        scanAllBtn.classList.remove('hidden');
+        logoutBtn.classList.remove('hidden');
         document.getElementById('fund-chat-id-wrap').classList.remove('hidden');
+        document.getElementById('admin-password-card').classList.remove('hidden');
+        document.getElementById('btn-revoke-share').classList.remove('hidden');
       } else {
         badge.textContent = CHAT_TYPE === 'private' ? 'Cá nhân' : 'Nhóm';
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-100';
+        settingsTabBtn.classList.remove('hidden');
+        scanAllBtn.classList.remove('hidden');
+        logoutBtn.classList.remove('hidden');
         document.getElementById('fund-chat-id-wrap').classList.add('hidden');
+        document.getElementById('admin-password-card').classList.add('hidden');
+        document.getElementById('btn-revoke-share').classList.add('hidden');
       }
       Promise.all([loadSources(), loadDashboard()]).catch(() => {});
     }
@@ -384,10 +474,12 @@ export function renderAppHtml(initialContext = {}) {
     function logout(errMsg) {
       TOKEN = '';
       ROLE = 'chat';
+      LOCKED_SOURCE_ID = 'all';
       sessionStorage.removeItem('cake_token');
       sessionStorage.removeItem('cake_role');
       sessionStorage.removeItem('cake_title');
       sessionStorage.removeItem('cake_chat_type');
+      sessionStorage.removeItem('cake_locked_source');
       showLoginView(errMsg);
     }
 
@@ -445,9 +537,23 @@ export function renderAppHtml(initialContext = {}) {
 
       const select = document.getElementById('filter-fund');
       const prev = select.value;
-      select.innerHTML = '<option value="all">Tất cả các quỹ</option>' +
-        state.sources.map(s => '<option value="' + s.id + '">' + esc(s.alias_name || s.encoded_id) + '</option>').join('');
-      if ([...select.options].some(o => o.value === prev)) select.value = prev;
+      const optionsHtml = '<option value="all">Tất cả các quỹ</option>' +
+        state.sources.map(s => '<option value="' + s.id + '">' + esc(s.alias_name || s.encoded_id || ('Quỹ #' + s.id)) + '</option>').join('');
+      select.innerHTML = optionsHtml;
+      if (ROLE === 'viewer' && LOCKED_SOURCE_ID && LOCKED_SOURCE_ID !== 'all') {
+        select.value = LOCKED_SOURCE_ID;
+        select.disabled = true;
+      } else {
+        select.disabled = false;
+        if ([...select.options].some(o => o.value === prev)) select.value = prev;
+      }
+
+      const shareSelect = document.getElementById('share-source');
+      if (shareSelect) {
+        const prevShare = shareSelect.value;
+        shareSelect.innerHTML = optionsHtml;
+        if ([...shareSelect.options].some(o => o.value === prevShare)) shareSelect.value = prevShare;
+      }
 
       const listEl = document.getElementById('sources-list');
       if (!state.sources.length) {
@@ -662,6 +768,63 @@ export function renderAppHtml(initialContext = {}) {
 
     document.getElementById('btn-logout').addEventListener('click', () => logout(''));
     document.getElementById('btn-cancel-edit').addEventListener('click', resetFundForm);
+
+    document.getElementById('btn-create-share').addEventListener('click', async () => {
+      try {
+        const res = await api('/api/share', {
+          method: 'POST',
+          body: JSON.stringify({
+            source_id: document.getElementById('share-source').value,
+            ttl_days: Number(document.getElementById('share-ttl').value || 7),
+          }),
+        });
+        document.getElementById('share-url-output').value = res.share_url;
+        document.getElementById('share-result-wrap').classList.remove('hidden');
+        toast('Đã tạo link Public Dashboard (' + res.expires_in_days + ' ngày)!');
+      } catch (e) { toast(e.message, true); }
+    });
+
+    document.getElementById('btn-copy-share').addEventListener('click', async () => {
+      const val = document.getElementById('share-url-output').value;
+      if (!val) return;
+      try {
+        await navigator.clipboard.writeText(val);
+        toast('Đã copy link chia sẻ!');
+      } catch {
+        document.getElementById('share-url-output').select();
+        document.execCommand('copy');
+        toast('Đã copy link chia sẻ!');
+      }
+    });
+
+    document.getElementById('btn-revoke-share').addEventListener('click', async () => {
+      if (!confirm('Thu hồi toàn bộ link Public Dashboard đã tạo trước đây?')) return;
+      try {
+        await api('/api/share/revoke', { method: 'POST' });
+        document.getElementById('share-result-wrap').classList.add('hidden');
+        document.getElementById('share-url-output').value = '';
+        toast('Đã vô hiệu hóa toàn bộ link chia sẻ cũ!');
+      } catch (e) { toast(e.message, true); }
+    });
+
+    document.getElementById('change-password-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const currentPassword = document.getElementById('pw-current').value;
+      const newPassword = document.getElementById('pw-new').value;
+      const confirmPassword = document.getElementById('pw-confirm').value;
+      if (newPassword !== confirmPassword) {
+        toast('Mật khẩu mới nhập lại không khớp.', true);
+        return;
+      }
+      try {
+        await api('/api/auth/change-password', {
+          method: 'POST',
+          body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+        });
+        document.getElementById('change-password-form').reset();
+        toast('Đã đổi mật khẩu Admin thành công!');
+      } catch (err) { toast(err.message, true); }
+    });
 
     document.querySelectorAll('.tab-btn').forEach(btn => {
       btn.addEventListener('click', () => {
