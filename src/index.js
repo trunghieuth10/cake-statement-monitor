@@ -5,17 +5,23 @@ import {
   ensureSchema,
   upsertCakeSource,
   getSourcesByChat,
+  getAllSources,
   updateSourceSettings,
+  updateSourceSettingsAdmin,
   setAllSourcesActiveForChat,
   getSourceById,
+  getSourceByIdAdmin,
   deleteCakeSource,
+  deleteCakeSourceAdmin,
   getPeriodReportStats,
   getDailySeriesForChat,
   searchTransactionsForChat,
   getTransactionsForExport,
+  getSetting,
+  setSetting,
 } from './db/queries.js';
 import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
-import { extractTokenFromRequest, verifyMagicToken } from './telegram/auth.js';
+import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
 import { handleTelegramWebhook, sendNotifyEvent } from './telegram/bot.js';
 import {
   handleGetTransactions,
@@ -32,6 +38,39 @@ function json(data, status = 200) {
       'Cache-Control': 'no-store',
     },
   });
+}
+
+function timingSafeEqual(a, b) {
+  if (typeof a !== 'string' || typeof b !== 'string') return false;
+  if (a.length !== b.length) return false;
+  let diff = 0;
+  for (let i = 0; i < a.length; i++) {
+    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  }
+  return diff === 0;
+}
+
+function generateRandomPassword(length = 12) {
+  const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+}
+
+async function getOrInitAdminPassword(env) {
+  if (env.ADMIN_PASSWORD && String(env.ADMIN_PASSWORD).trim()) {
+    return { password: String(env.ADMIN_PASSWORD).trim(), fromEnv: true };
+  }
+  let stored = await getSetting(env.DB, 'admin_password');
+  if (!stored) {
+    stored = generateRandomPassword(12);
+    await setSetting(env.DB, 'admin_password', stored);
+  }
+  return { password: stored, fromEnv: false };
 }
 
 async function authenticateApi(request, env) {
@@ -62,6 +101,8 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
     totalExpense: g.total_expense || 0,
     notifyType: meta.notifyType || 'all',
     minAmount: meta.minAmount || 0,
+    notifyEnabled: meta.notifyEnabled !== undefined ? meta.notifyEnabled : true,
+    scanIntervalMinutes: meta.scanIntervalMinutes !== undefined ? meta.scanIntervalMinutes : 5,
   });
 
   await scanSingleSource(env, source, {
@@ -76,9 +117,28 @@ const botDeps = {
   addSource: (env, chatId, url, meta) =>
     addAndSyncSource(env, chatId, url, { ...meta, sendInitialSummary: true }),
   getSourcesStatus: (env, chatId) => getSourcesByChat(env.DB, chatId),
+  getSource: (env, sourceId, chatId) => getSourceById(env.DB, sourceId, chatId),
+  updateSource: (env, sourceId, chatId, settings) =>
+    updateSourceSettings(env.DB, sourceId, chatId, settings),
+  deleteSource: (env, sourceId, chatId) => deleteCakeSource(env.DB, sourceId, chatId),
+  backfillSource: async (env, sourceId, chatId) => {
+    const src = await getSourceById(env.DB, sourceId, chatId);
+    if (!src) return null;
+    return await backfillSourceHistory(env, src, { maxPages: 25 });
+  },
+  scanOneSource: async (env, sourceId, chatId) => {
+    const res = await runScheduledScan(env, {
+      chatId,
+      sourceId,
+      dueOnly: false,
+      notifyCallback: (ev) => sendNotifyEvent(env, ev),
+    });
+    return res.results?.[0] || null;
+  },
   scanChatSources: (env, chatId) =>
     runScheduledScan(env, {
       chatId,
+      dueOnly: false,
       notifyCallback: (ev) => sendNotifyEvent(env, ev),
     }),
   setNotificationsPaused: (env, chatId, paused) =>
@@ -109,34 +169,92 @@ export default {
             token,
             chatTitle: verified.payload.chat_title,
             chatType: verified.payload.chat_type,
+            role: verified.payload.role || 'chat',
           };
         } else {
           initialContext = { error: 'Liên kết đăng nhập đã hết hạn hoặc không hợp lệ.' };
         }
       }
+
+      if (!initialContext.token && !env.ADMIN_PASSWORD) {
+        const loggedIn = await getSetting(env.DB, 'admin_logged_in');
+        if (loggedIn !== '1') {
+          const { password } = await getOrInitAdminPassword(env);
+          initialContext.autoPasswordHint = password;
+        }
+      }
+
       return new Response(renderAppHtml(initialContext), {
         headers: { 'Content-Type': 'text/html; charset=utf-8' },
       });
     }
 
+    if (pathname === '/api/auth/login' && request.method === 'POST') {
+      try {
+        const body = await request.json();
+        const inputPassword = String(body?.password || '');
+        if (!inputPassword) {
+          return json({ error: 'Vui lòng nhập mật khẩu quản trị.' }, 400);
+        }
+
+        const { password, fromEnv } = await getOrInitAdminPassword(env);
+        if (!timingSafeEqual(inputPassword, password)) {
+          return json({ error: 'Mật khẩu quản trị không đúng.' }, 401);
+        }
+
+        if (!fromEnv) {
+          await setSetting(env.DB, 'admin_logged_in', '1');
+        }
+
+        const adminPayload = {
+          chat_id: 'admin',
+          chat_type: 'admin',
+          chat_title: 'Quản trị viên (Admin)',
+          role: 'admin',
+        };
+        const token = await signMagicToken(adminPayload, env.AUTH_SECRET, 7 * 86400);
+
+        return json({
+          ok: true,
+          token,
+          role: 'admin',
+          chat_title: adminPayload.chat_title,
+          chat_type: adminPayload.chat_type,
+        });
+      } catch {
+        return json({ error: 'Yêu cầu đăng nhập không hợp lệ.' }, 400);
+      }
+    }
+
     if (pathname.startsWith('/api/')) {
       const auth = await authenticateApi(request, env);
       if (!auth) return json({ error: 'Unauthorized' }, 401);
+      const isAdmin = auth.role === 'admin';
 
       if (pathname === '/api/sources' && request.method === 'GET') {
-        const items = await getSourcesByChat(env.DB, auth.chat_id);
+        const items = isAdmin
+          ? await getAllSources(env.DB)
+          : await getSourcesByChat(env.DB, auth.chat_id);
         return json({ items });
       }
 
       if (pathname === '/api/sources' && request.method === 'POST') {
         try {
           const body = await request.json();
-          const source = await addAndSyncSource(env, auth.chat_id, body.source_url, {
-            chatType: auth.chat_type,
-            chatTitle: auth.chat_title,
+          const targetChatId = isAdmin && body.chat_id && String(body.chat_id).trim()
+            ? String(body.chat_id).trim()
+            : auth.chat_id;
+          const targetChatType = isAdmin && targetChatId !== 'admin' ? 'private' : auth.chat_type;
+          const targetChatTitle = isAdmin && targetChatId !== 'admin' ? null : auth.chat_title;
+
+          const source = await addAndSyncSource(env, targetChatId, body.source_url, {
+            chatType: targetChatType,
+            chatTitle: targetChatTitle,
             aliasName: body.alias_name,
             notifyType: body.notify_type,
             minAmount: body.min_amount,
+            notifyEnabled: body.notify_enabled,
+            scanIntervalMinutes: body.scan_interval_minutes,
             sendInitialSummary: false,
           });
           return json({ ok: true, source }, 201);
@@ -150,23 +268,42 @@ export default {
         const sourceId = Number(sourceMatch[1]);
         if (request.method === 'PATCH') {
           const body = await request.json();
-          const updated = await updateSourceSettings(env.DB, sourceId, auth.chat_id, {
-            aliasName: body.alias_name,
-            notifyType: body.notify_type,
-            minAmount: body.min_amount,
-            isActive: body.is_active,
-          });
+          const updated = isAdmin
+            ? await updateSourceSettingsAdmin(env.DB, sourceId, {
+                aliasName: body.alias_name,
+                notifyType: body.notify_type,
+                minAmount: body.min_amount,
+                isActive: body.is_active,
+                notifyEnabled: body.notify_enabled,
+                scanIntervalMinutes: body.scan_interval_minutes,
+                chatId: body.chat_id,
+              })
+            : await updateSourceSettings(env.DB, sourceId, auth.chat_id, {
+                aliasName: body.alias_name,
+                notifyType: body.notify_type,
+                minAmount: body.min_amount,
+                isActive: body.is_active,
+                notifyEnabled: body.notify_enabled,
+                scanIntervalMinutes: body.scan_interval_minutes,
+              });
           return updated ? json({ ok: true, source: updated }) : json({ error: 'Not found' }, 404);
         }
         if (request.method === 'DELETE') {
-          await deleteCakeSource(env.DB, sourceId, auth.chat_id);
+          if (isAdmin) {
+            await deleteCakeSourceAdmin(env.DB, sourceId);
+          } else {
+            await deleteCakeSource(env.DB, sourceId, auth.chat_id);
+          }
           return json({ ok: true });
         }
       }
 
       const backfillMatch = pathname.match(/^\/api\/sources\/(\d+)\/backfill$/);
       if (backfillMatch && request.method === 'POST') {
-        const source = await getSourceById(env.DB, Number(backfillMatch[1]), auth.chat_id);
+        const sourceId = Number(backfillMatch[1]);
+        const source = isAdmin
+          ? await getSourceByIdAdmin(env.DB, sourceId)
+          : await getSourceById(env.DB, sourceId, auth.chat_id);
         if (!source) return json({ error: 'Not found' }, 404);
         try {
           const res = await backfillSourceHistory(env, source, { maxPages: 25 });
@@ -179,8 +316,9 @@ export default {
       const scanOneMatch = pathname.match(/^\/api\/sources\/(\d+)\/scan$/);
       if (scanOneMatch && request.method === 'POST') {
         const res = await runScheduledScan(env, {
-          chatId: auth.chat_id,
+          chatId: isAdmin ? null : auth.chat_id,
           sourceId: Number(scanOneMatch[1]),
+          dueOnly: false,
           notifyCallback: (ev) => sendNotifyEvent(env, ev),
         });
         return json(res.results?.[0] || { ok: false, error: 'Source not found' });
@@ -188,7 +326,8 @@ export default {
 
       if (pathname === '/api/scan' && request.method === 'POST') {
         const res = await runScheduledScan(env, {
-          chatId: auth.chat_id,
+          chatId: isAdmin ? null : auth.chat_id,
+          dueOnly: false,
           notifyCallback: (ev) => sendNotifyEvent(env, ev),
         });
         return json(res);
@@ -214,6 +353,7 @@ export default {
     ctx.waitUntil((async () => {
       if (env?.DB) await ensureSchema(env.DB);
       await runScheduledScan(env, {
+        dueOnly: true,
         notifyCallback: (ev) => sendNotifyEvent(env, ev),
       });
     })());

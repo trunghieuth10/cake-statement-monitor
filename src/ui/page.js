@@ -31,25 +31,44 @@ export function renderAppHtml(initialContext = {}) {
 <body class="bg-slate-50 text-slate-800 min-h-screen flex flex-col antialiased">
   <div id="toast-container" class="fixed top-4 right-4 z-50 flex flex-col gap-2 max-w-sm w-full pointer-events-none px-4 sm:px-0"></div>
 
-  <!-- Auth Error View -->
-  <div id="auth-error-view" class="hidden flex-1 flex items-center justify-center p-4">
-    <div class="bg-white border border-slate-200 rounded-2xl shadow-sm max-w-md w-full p-8 text-center">
-      <div class="w-14 h-14 rounded-2xl bg-cake-50 text-cake-600 flex items-center justify-center mx-auto mb-5">
+  <!-- Admin Login View -->
+  <div id="login-view" class="hidden flex-1 flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-sm max-w-md w-full p-8">
+      <div class="w-14 h-14 rounded-2xl bg-gradient-to-br from-cake-500 to-indigo-600 text-white flex items-center justify-center mx-auto mb-5 shadow-sm">
         <svg class="w-7 h-7" fill="none" stroke="currentColor" stroke-width="2" viewBox="0 0 24 24">
           <path stroke-linecap="round" stroke-linejoin="round" d="M12 15v2m-6 4h12a2 2 0 002-2v-6a2 2 0 00-2-2H6a2 2 0 00-2 2v6a2 2 0 002 2zm10-10V7a4 4 0 00-8 0v4h8z" />
         </svg>
       </div>
-      <h1 class="text-xl font-bold text-slate-900 mb-2">Thiếu hoặc hết hạn Magic Token</h1>
-      <p id="auth-error-message" class="text-sm text-slate-600 leading-relaxed mb-6">
-        Vui lòng mở Telegram Bot (chat riêng hoặc nhóm) và gõ lệnh bên dưới để nhận liên kết đăng nhập mới.
+      <h1 class="text-xl font-bold text-slate-900 text-center mb-1">Cake Statement Monitor</h1>
+      <p id="login-subtitle" class="text-sm text-slate-500 text-center mb-6">
+        Đăng nhập bằng mật khẩu quản trị (Admin) để quản lý toàn bộ quỹ &amp; báo cáo.
       </p>
-      <div class="bg-slate-100 border border-slate-200 rounded-xl px-4 py-3 mb-6 flex items-center justify-between">
-        <code class="text-sm font-semibold text-cake-700">/config</code>
-        <span class="text-xs text-slate-500">Gửi trong Telegram Bot</span>
+
+      <div id="login-error-box" class="hidden mb-4 px-3.5 py-2.5 rounded-xl bg-rose-50 border border-rose-200 text-rose-700 text-xs font-medium"></div>
+
+      <div id="auto-password-hint" class="hidden mb-4 px-3.5 py-3 rounded-xl bg-amber-50 border border-amber-200 text-amber-900 text-xs leading-relaxed">
+        <div class="font-semibold mb-1">Mật khẩu Admin khởi tạo tự động (chỉ hiển thị lần đầu):</div>
+        <div class="flex items-center justify-between gap-2 bg-white/80 rounded-lg px-2.5 py-1.5 border border-amber-200">
+          <code id="auto-password-value" class="font-mono font-bold text-sm select-all"></code>
+          <button type="button" id="btn-fill-hint" class="text-xs font-semibold text-cake-600 hover:text-cake-700">Điền nhanh</button>
+        </div>
       </div>
-      <button onclick="window.location.reload()" class="w-full py-2.5 px-4 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-sm font-medium transition">
-        Tải lại trang
-      </button>
+
+      <form id="login-form" class="space-y-4">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1.5">Mật khẩu Admin</label>
+          <input id="login-password" type="password" required autocomplete="current-password" placeholder="Nhập ADMIN_PASSWORD..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2.5 text-sm focus:outline-none focus:ring-2 focus:ring-cake-500 focus:bg-white" />
+        </div>
+        <button id="btn-login" type="submit" class="w-full py-2.5 px-4 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold transition shadow-sm">
+          Đăng nhập Admin
+        </button>
+      </form>
+
+      <div class="mt-6 pt-5 border-t border-slate-100 text-center">
+        <p class="text-xs text-slate-500">
+          Hoặc dùng lệnh <code class="px-1.5 py-0.5 rounded bg-slate-100 font-semibold text-cake-700">/config</code> trong Telegram Bot để mở nhanh theo nhóm chat, hay <code class="px-1.5 py-0.5 rounded bg-slate-100 font-semibold text-cake-700">/list</code> để cấu hình trực tiếp trên Telegram.
+        </p>
+      </div>
     </div>
   </div>
 
@@ -82,12 +101,15 @@ export function renderAppHtml(initialContext = {}) {
             <button id="btn-scan-all" type="button" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold transition shadow-sm">
               Quét ngay
             </button>
+            <button id="btn-logout" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-slate-600 text-sm font-medium transition">
+              Đăng xuất
+            </button>
           </div>
         </div>
 
         <nav class="flex gap-6 -mb-px">
           <button type="button" data-tab="dashboard" class="tab-btn py-3 px-1 border-b-2 font-semibold text-sm border-cake-600 text-cake-600">
-            Tổng quan & Báo cáo
+            Tổng quan &amp; Báo cáo
           </button>
           <button type="button" data-tab="settings" class="tab-btn py-3 px-1 border-b-2 font-medium text-sm border-transparent text-slate-500 hover:text-slate-700">
             Cấu hình Quỹ (<span id="settings-fund-count">0</span>)
@@ -208,7 +230,7 @@ export function renderAppHtml(initialContext = {}) {
           <h2 id="fund-form-title" class="text-base font-bold text-slate-900 mb-4">Thêm link sao kê Cake mới</h2>
           <form id="fund-form" class="space-y-4">
             <input type="hidden" id="fund-edit-id" value="" />
-            <div>
+            <div id="fund-url-wrap">
               <label class="block text-xs font-semibold text-slate-700 mb-1">Link sao kê Cake *</label>
               <input id="fund-url" type="url" required placeholder="https://statement.cake.vn/view?encoded_id=..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm" />
             </div>
@@ -216,23 +238,35 @@ export function renderAppHtml(initialContext = {}) {
               <label class="block text-xs font-semibold text-slate-700 mb-1">Tên gợi nhớ</label>
               <input id="fund-name" type="text" placeholder="VD: Quỹ ăn trưa, Quỹ đá bóng..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm" />
             </div>
+            <div id="fund-chat-id-wrap" class="hidden">
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Telegram Chat ID nhận thông báo (tùy chọn)</label>
+              <input id="fund-chat-id" type="text" placeholder="VD: -100123456789 hoặc để trống" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm" />
+            </div>
             <div class="grid grid-cols-2 gap-3">
               <div>
-                <label class="block text-xs font-semibold text-slate-700 mb-1">Thông báo</label>
-                <select id="fund-notify-type" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
-                  <option value="all">Tất cả (Thu & Chi)</option>
-                  <option value="income">Chỉ Thu</option>
-                  <option value="expense">Chỉ Chi</option>
-                </select>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Tần suất quét (phút)</label>
+                <input id="fund-scan-interval" type="number" min="1" max="1440" value="5" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
               </div>
               <div>
                 <label class="block text-xs font-semibold text-slate-700 mb-1">Ngưỡng tối thiểu (đ)</label>
                 <input id="fund-min-amount" type="number" min="0" value="0" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
               </div>
             </div>
+            <div>
+              <label class="block text-xs font-semibold text-slate-700 mb-1">Loại giao dịch thông báo</label>
+              <select id="fund-notify-type" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+                <option value="all">Tất cả (Thu &amp; Chi)</option>
+                <option value="income">Chỉ Thu</option>
+                <option value="expense">Chỉ Chi</option>
+              </select>
+            </div>
+            <label class="flex items-center gap-2.5 cursor-pointer select-none pt-1">
+              <input id="fund-notify-enabled" type="checkbox" checked class="w-4 h-4 rounded border-slate-300 text-cake-600 focus:ring-cake-500" />
+              <span class="text-xs font-medium text-slate-700">Gửi tin nhắn Telegram khi phát hiện giao dịch mới</span>
+            </label>
             <div class="flex gap-2">
               <button type="submit" id="btn-save-fund" class="flex-1 py-2.5 px-4 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold">
-                Lưu cấu hình & Đồng bộ
+                Lưu cấu hình &amp; Đồng bộ
               </button>
               <button type="button" id="btn-cancel-edit" class="hidden py-2.5 px-4 rounded-xl border border-slate-200 text-sm">Hủy</button>
             </div>
@@ -251,8 +285,15 @@ export function renderAppHtml(initialContext = {}) {
     const INITIAL_CONTEXT = ${safeInitialJson};
     const urlParams = new URLSearchParams(window.location.search);
     let TOKEN = urlParams.get('token') || INITIAL_CONTEXT.token || sessionStorage.getItem('cake_token') || '';
-    if (urlParams.get('token')) {
+    let ROLE = INITIAL_CONTEXT.role || sessionStorage.getItem('cake_role') || 'chat';
+    let CHAT_TITLE = INITIAL_CONTEXT.chatTitle || sessionStorage.getItem('cake_title') || 'Telegram User';
+    let CHAT_TYPE = INITIAL_CONTEXT.chatType || sessionStorage.getItem('cake_chat_type') || 'private';
+
+    if (urlParams.get('token') && INITIAL_CONTEXT.token) {
       sessionStorage.setItem('cake_token', TOKEN);
+      sessionStorage.setItem('cake_role', ROLE);
+      sessionStorage.setItem('cake_title', CHAT_TITLE);
+      sessionStorage.setItem('cake_chat_type', CHAT_TYPE);
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
@@ -268,6 +309,13 @@ export function renderAppHtml(initialContext = {}) {
 
     function fmtVND(n) {
       return Math.round(Number(n || 0)).toLocaleString('vi-VN') + ' đ';
+    }
+
+    function fmtInterval(min) {
+      const m = Math.max(1, Number(min || 5));
+      if (m < 60) return m + ' phút';
+      if (m % 60 === 0) return (m / 60) + ' giờ';
+      return m + ' phút';
     }
 
     function esc(s) {
@@ -292,7 +340,7 @@ export function renderAppHtml(initialContext = {}) {
         },
       });
       if (res.status === 401) {
-        showAuthError('Phiên đăng nhập đã hết hạn hoặc không hợp lệ.');
+        logout('Phiên đăng nhập đã hết hạn hoặc không hợp lệ.');
         throw new Error('Unauthorized');
       }
       const data = await res.json();
@@ -300,11 +348,80 @@ export function renderAppHtml(initialContext = {}) {
       return data;
     }
 
-    function showAuthError(msg) {
+    function showLoginView(errMsg) {
       document.getElementById('app-shell').classList.add('hidden');
-      document.getElementById('auth-error-view').classList.remove('hidden');
-      if (msg) document.getElementById('auth-error-message').textContent = msg;
+      document.getElementById('login-view').classList.remove('hidden');
+      const errBox = document.getElementById('login-error-box');
+      if (errMsg) {
+        errBox.textContent = errMsg;
+        errBox.classList.remove('hidden');
+      } else {
+        errBox.classList.add('hidden');
+      }
+      if (INITIAL_CONTEXT.autoPasswordHint) {
+        document.getElementById('auto-password-value').textContent = INITIAL_CONTEXT.autoPasswordHint;
+        document.getElementById('auto-password-hint').classList.remove('hidden');
+      }
     }
+
+    function enterApp() {
+      document.getElementById('login-view').classList.add('hidden');
+      document.getElementById('app-shell').classList.remove('hidden');
+      document.getElementById('header-user-name').textContent = CHAT_TITLE;
+      const badge = document.getElementById('header-chat-badge');
+      if (ROLE === 'admin') {
+        badge.textContent = 'Admin';
+        badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200';
+        document.getElementById('fund-chat-id-wrap').classList.remove('hidden');
+      } else {
+        badge.textContent = CHAT_TYPE === 'private' ? 'Cá nhân' : 'Nhóm';
+        badge.className = 'px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-100';
+        document.getElementById('fund-chat-id-wrap').classList.add('hidden');
+      }
+      Promise.all([loadSources(), loadDashboard()]).catch(() => {});
+    }
+
+    function logout(errMsg) {
+      TOKEN = '';
+      ROLE = 'chat';
+      sessionStorage.removeItem('cake_token');
+      sessionStorage.removeItem('cake_role');
+      sessionStorage.removeItem('cake_title');
+      sessionStorage.removeItem('cake_chat_type');
+      showLoginView(errMsg);
+    }
+
+    function resetFundForm() {
+      document.getElementById('fund-form').reset();
+      document.getElementById('fund-edit-id').value = '';
+      document.getElementById('fund-scan-interval').value = '5';
+      document.getElementById('fund-notify-enabled').checked = true;
+      document.getElementById('fund-url').required = true;
+      document.getElementById('fund-url-wrap').classList.remove('hidden');
+      document.getElementById('fund-form-title').textContent = 'Thêm link sao kê Cake mới';
+      document.getElementById('btn-save-fund').textContent = 'Lưu cấu hình & Đồng bộ';
+      document.getElementById('btn-cancel-edit').classList.add('hidden');
+    }
+
+    window.editSource = (id) => {
+      const s = state.sources.find(x => Number(x.id) === Number(id));
+      if (!s) return;
+      document.getElementById('fund-edit-id').value = String(s.id);
+      document.getElementById('fund-url').required = false;
+      document.getElementById('fund-url-wrap').classList.add('hidden');
+      document.getElementById('fund-name').value = s.alias_name || '';
+      document.getElementById('fund-notify-type').value = s.notify_type || 'all';
+      document.getElementById('fund-min-amount').value = String(s.min_amount || 0);
+      document.getElementById('fund-scan-interval').value = String(s.scan_interval_minutes || 5);
+      document.getElementById('fund-notify-enabled').checked = Number(s.notify_enabled ?? 1) !== 0;
+      if (ROLE === 'admin') {
+        document.getElementById('fund-chat-id').value = s.chat_id === 'admin' ? '' : (s.chat_id || '');
+      }
+      document.getElementById('fund-form-title').textContent = 'Chỉnh sửa quỹ #' + s.id;
+      document.getElementById('btn-save-fund').textContent = 'Cập nhật cấu hình';
+      document.getElementById('btn-cancel-edit').classList.remove('hidden');
+      document.getElementById('fund-name').focus();
+    };
 
     function getFilterParams() {
       const p = new URLSearchParams();
@@ -337,25 +454,41 @@ export function renderAppHtml(initialContext = {}) {
         listEl.innerHTML = '<p class="text-sm text-slate-500">Chưa có quỹ nào. Hãy thêm link sao kê Cake ở bên trái.</p>';
         return;
       }
-      listEl.innerHTML = state.sources.map(s => \`
-        <div class="border border-slate-200 rounded-xl p-4 flex flex-col sm:flex-row sm:items-center justify-between gap-3">
-          <div>
-            <div class="flex items-center gap-2">
-              <span class="font-bold text-slate-900">\${esc(s.alias_name || s.encoded_id)}</span>
-              <span class="px-2 py-0.5 rounded-full text-xs \${s.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}">
-                \${s.is_active ? 'Active' : 'Paused'}
-              </span>
+      listEl.innerHTML = state.sources.map(s => {
+        const notifyOn = Number(s.notify_enabled ?? 1) !== 0;
+        return \`
+        <div class="border border-slate-200 rounded-xl p-4 flex flex-col gap-3">
+          <div class="flex flex-col sm:flex-row sm:items-center justify-between gap-2">
+            <div>
+              <div class="flex flex-wrap items-center gap-2">
+                <span class="font-bold text-slate-900">#\${s.id} \${esc(s.alias_name || s.encoded_id)}</span>
+                <span class="px-2 py-0.5 rounded-full text-xs \${s.is_active ? 'bg-emerald-50 text-emerald-700' : 'bg-slate-100 text-slate-600'}">
+                  \${s.is_active ? 'Đang quét' : 'Tạm dừng'}
+                </span>
+                <span class="px-2 py-0.5 rounded-full text-xs \${notifyOn ? 'bg-cake-50 text-cake-700' : 'bg-slate-100 text-slate-500'}">
+                  \${notifyOn ? 'Báo tin: Bật' : 'Báo tin: Tắt'}
+                </span>
+                <span class="px-2 py-0.5 rounded-full text-xs bg-indigo-50 text-indigo-700">
+                  Mỗi \${fmtInterval(s.scan_interval_minutes)}
+                </span>
+              </div>
+              <div class="text-xs text-slate-500 mt-1.5">
+                Số dư: <strong>\${fmtVND(s.balance)}</strong> • Lọc: \${s.notify_type} (≥ \${fmtVND(s.min_amount)})
+                \${ROLE === 'admin' ? ' • Chat: <code>' + esc(s.chat_id) + '</code>' : ''}
+              </div>
             </div>
-            <div class="text-xs text-slate-500 mt-1">Số dư: <strong>\${fmtVND(s.balance)}</strong> • Thông báo: \${s.notify_type} (≥ \${fmtVND(s.min_amount)})</div>
           </div>
-          <div class="flex items-center gap-2 text-xs">
+          <div class="flex flex-wrap items-center gap-2 text-xs">
+            <button onclick="editSource(\${s.id})" class="px-2.5 py-1.5 rounded-lg border border-cake-200 text-cake-700 bg-cake-50 hover:bg-cake-100 font-medium">Sửa</button>
+            <button onclick="toggleNotify(\${s.id}, \${notifyOn ? 0 : 1})" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">\${notifyOn ? 'Tắt báo tin' : 'Bật báo tin'}</button>
             \${Number(s.backfill_done) === 1 ? '<span class="px-2 py-1 rounded-lg bg-emerald-50 text-emerald-700 font-medium">Đã đủ lịch sử</span>' : \`<button onclick="backfillAll(\${s.id})" class="px-2.5 py-1.5 rounded-lg border border-indigo-200 text-indigo-700 bg-indigo-50 hover:bg-indigo-100 font-medium">Tải đủ lịch sử</button>\`}
             <button onclick="scanOne(\${s.id})" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">Quét</button>
-            <button onclick="toggleSource(\${s.id}, \${s.is_active ? 0 : 1})" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">\${s.is_active ? 'Tạm dừng' : 'Bật'}</button>
+            <button onclick="toggleSource(\${s.id}, \${s.is_active ? 0 : 1})" class="px-2.5 py-1.5 rounded-lg border border-slate-200 hover:bg-slate-50">\${s.is_active ? 'Tạm dừng' : 'Bật quét'}</button>
             <button onclick="deleteSource(\${s.id})" class="px-2.5 py-1.5 rounded-lg border border-rose-200 text-rose-600 hover:bg-rose-50">Xóa</button>
           </div>
         </div>
-      \`).join('');
+      \`;
+      }).join('');
     }
 
     async function loadDashboard() {
@@ -472,6 +605,14 @@ export function renderAppHtml(initialContext = {}) {
       } catch (e) { toast(e.message, true); }
     };
 
+    window.toggleNotify = async (id, enabled) => {
+      try {
+        await api('/api/sources/' + id, { method: 'PATCH', body: JSON.stringify({ notify_enabled: Boolean(enabled) }) });
+        toast(enabled ? 'Đã bật gửi tin nhắn giao dịch mới.' : 'Đã tắt gửi tin nhắn giao dịch mới.');
+        await loadSources();
+      } catch (e) { toast(e.message, true); }
+    };
+
     window.deleteSource = async (id) => {
       if (!confirm('Xóa quỹ này và toàn bộ lịch sử giao dịch đã lưu?')) return;
       try {
@@ -480,6 +621,47 @@ export function renderAppHtml(initialContext = {}) {
         await Promise.all([loadSources(), loadDashboard()]);
       } catch (e) { toast(e.message, true); }
     };
+
+    document.getElementById('btn-fill-hint').addEventListener('click', () => {
+      document.getElementById('login-password').value = INITIAL_CONTEXT.autoPasswordHint || '';
+    });
+
+    document.getElementById('login-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('btn-login');
+      const errBox = document.getElementById('login-error-box');
+      errBox.classList.add('hidden');
+      btn.disabled = true;
+      btn.textContent = 'Đang đăng nhập...';
+      try {
+        const res = await fetch('/api/auth/login', {
+          method: 'POST',
+          headers: { 'Content-Type': 'application/json' },
+          body: JSON.stringify({ password: document.getElementById('login-password').value }),
+        });
+        const data = await res.json();
+        if (!res.ok) throw new Error(data.error || 'Đăng nhập thất bại');
+        TOKEN = data.token;
+        ROLE = data.role || 'admin';
+        CHAT_TITLE = data.chat_title || 'Quản trị viên (Admin)';
+        CHAT_TYPE = data.chat_type || 'admin';
+        sessionStorage.setItem('cake_token', TOKEN);
+        sessionStorage.setItem('cake_role', ROLE);
+        sessionStorage.setItem('cake_title', CHAT_TITLE);
+        sessionStorage.setItem('cake_chat_type', CHAT_TYPE);
+        document.getElementById('login-password').value = '';
+        enterApp();
+      } catch (err) {
+        errBox.textContent = err.message;
+        errBox.classList.remove('hidden');
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Đăng nhập Admin';
+      }
+    });
+
+    document.getElementById('btn-logout').addEventListener('click', () => logout(''));
+    document.getElementById('btn-cancel-edit').addEventListener('click', resetFundForm);
 
     document.querySelectorAll('.tab-btn').forEach(btn => {
       btn.addEventListener('click', () => {
@@ -498,19 +680,38 @@ export function renderAppHtml(initialContext = {}) {
 
     document.getElementById('fund-form').addEventListener('submit', async (e) => {
       e.preventDefault();
+      const editId = document.getElementById('fund-edit-id').value;
       try {
-        await api('/api/sources', {
-          method: 'POST',
-          body: JSON.stringify({
-            source_url: document.getElementById('fund-url').value.trim(),
-            alias_name: document.getElementById('fund-name').value.trim() || null,
-            notify_type: document.getElementById('fund-notify-type').value,
-            min_amount: Number(document.getElementById('fund-min-amount').value || 0),
-          }),
-        });
-        document.getElementById('fund-form').reset();
-        toast('Đã thêm quỹ và đồng bộ dữ liệu!');
-        await Promise.all([loadSources(), loadDashboard()]);
+        const payload = {
+          alias_name: document.getElementById('fund-name').value.trim() || null,
+          notify_type: document.getElementById('fund-notify-type').value,
+          min_amount: Number(document.getElementById('fund-min-amount').value || 0),
+          scan_interval_minutes: Math.min(1440, Math.max(1, Number(document.getElementById('fund-scan-interval').value || 5))),
+          notify_enabled: document.getElementById('fund-notify-enabled').checked,
+        };
+        const chatIdVal = document.getElementById('fund-chat-id').value.trim();
+        if (ROLE === 'admin' && chatIdVal) {
+          payload.chat_id = chatIdVal;
+        }
+
+        if (editId) {
+          await api('/api/sources/' + editId, {
+            method: 'PATCH',
+            body: JSON.stringify(payload),
+          });
+          resetFundForm();
+          toast('Đã cập nhật cấu hình quỹ!');
+          await loadSources();
+        } else {
+          payload.source_url = document.getElementById('fund-url').value.trim();
+          await api('/api/sources', {
+            method: 'POST',
+            body: JSON.stringify(payload),
+          });
+          resetFundForm();
+          toast('Đã thêm quỹ và đồng bộ dữ liệu!');
+          await Promise.all([loadSources(), loadDashboard()]);
+        }
       } catch (err) { toast(err.message, true); }
     });
 
@@ -538,12 +739,9 @@ export function renderAppHtml(initialContext = {}) {
     document.getElementById('doughnut-mode-income').addEventListener('click', () => { state.doughnutMode = 'income'; renderCharts(); });
 
     if (INITIAL_CONTEXT.error || !TOKEN) {
-      showAuthError(INITIAL_CONTEXT.error);
+      showLoginView(INITIAL_CONTEXT.error);
     } else {
-      document.getElementById('app-shell').classList.remove('hidden');
-      document.getElementById('header-user-name').textContent = INITIAL_CONTEXT.chatTitle || 'Telegram User';
-      document.getElementById('header-chat-badge').textContent = INITIAL_CONTEXT.chatType === 'private' ? 'Cá nhân' : 'Nhóm';
-      Promise.all([loadSources(), loadDashboard()]).catch(() => {});
+      enterApp();
     }
   </script>
 </body>

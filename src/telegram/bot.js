@@ -9,9 +9,16 @@ const VN_TIMEZONE = 'Asia/Ho_Chi_Minh';
 const DEFAULT_MAGIC_LINK_TTL = 86400;
 
 export const TELEGRAM_BOT_COMMANDS = [
-  { command: 'start', description: 'Khởi động & hướng dẫn sử dụng' },
+  { command: 'start', description: 'Khởi động & bảng điều khiển' },
   { command: 'menu', description: 'Mở bảng điều khiển nhanh' },
+  { command: 'list', description: 'Quản lý & cấu hình quỹ trực tiếp' },
   { command: 'add', description: 'Thêm link sao kê Cake (/add <url>)' },
+  { command: 'ten', description: 'Đổi tên quỹ (/ten <id> <tên mới>)' },
+  { command: 'loc', description: 'Lọc thông báo (/loc <id> all|thu|chi [min])' },
+  { command: 'tansuat', description: 'Đặt tần suất quét (/tansuat <id> <phút>)' },
+  { command: 'baotin', description: 'Bật/tắt gửi tin GD mới (/baotin <id> on|off)' },
+  { command: 'xoa', description: 'Xóa quỹ (/xoa <id>)' },
+  { command: 'backfill', description: 'Tải đủ lịch sử cũ (/backfill <id>)' },
   { command: 'status', description: 'Xem số dư & tổng thu/chi các quỹ' },
   { command: 'scan', description: 'Quét giao dịch mới ngay' },
   { command: 'homnay', description: 'Báo cáo thu chi hôm nay' },
@@ -21,8 +28,8 @@ export const TELEGRAM_BOT_COMMANDS = [
   { command: 'tim', description: 'Tìm giao dịch (/tim từ khóa)' },
   { command: 'xuat', description: 'Xuất file CSV sao kê' },
   { command: 'config', description: 'Mở Web Dashboard & Cấu hình' },
-  { command: 'pause', description: 'Tạm dừng thông báo' },
-  { command: 'resume', description: 'Bật lại thông báo' },
+  { command: 'pause', description: 'Tạm dừng quét toàn bộ quỹ' },
+  { command: 'resume', description: 'Bật lại quét toàn bộ quỹ' },
 ];
 
 export function escapeHtml(value) {
@@ -40,6 +47,13 @@ export function formatVND(amount) {
     .toString()
     .replace(/\B(?=(\d{3})+(?!\d))/g, '.');
   return `${formatted} đ`;
+}
+
+function formatIntervalLabel(minutes) {
+  const m = Math.max(1, Number(minutes || 5));
+  if (m < 60) return `${m} phút`;
+  if (m % 60 === 0) return `${m / 60} giờ`;
+  return `${m} phút`;
 }
 
 function formatDateTimeVN(input) {
@@ -91,10 +105,7 @@ export async function registerBotCommands(env) {
 }
 
 export async function sendMessage(env, chatId, text, options = {}) {
-  if (!env?.TELEGRAM_BOT_TOKEN) {
-    throw new Error('Missing TELEGRAM_BOT_TOKEN');
-  }
-
+  if (!env?.TELEGRAM_BOT_TOKEN) throw new Error('Missing TELEGRAM_BOT_TOKEN');
   const payload = {
     chat_id: chatId,
     text,
@@ -102,21 +113,30 @@ export async function sendMessage(env, chatId, text, options = {}) {
     disable_web_page_preview: true,
     ...options,
   };
-
-  const res = await fetch(
-    `${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`,
-    {
-      method: 'POST',
-      headers: { 'Content-Type': 'application/json' },
-      body: JSON.stringify(payload),
-    }
-  );
-
+  const res = await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify(payload),
+  });
   const data = await res.json();
-  if (!res.ok || !data.ok) {
-    throw new Error(`Telegram sendMessage failed (${res.status}): ${data.description || 'Unknown error'}`);
-  }
+  if (!res.ok || !data.ok) throw new Error(`Telegram sendMessage failed: ${data.description || res.status}`);
   return data.result;
+}
+
+async function editMessageText(env, chatId, messageId, text, options = {}) {
+  if (!env?.TELEGRAM_BOT_TOKEN) return;
+  await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/editMessageText`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      chat_id: chatId,
+      message_id: messageId,
+      text,
+      parse_mode: 'HTML',
+      disable_web_page_preview: true,
+      ...options,
+    }),
+  });
 }
 
 export async function sendTelegramPhoto(env, chatId, pngBytes, caption = '') {
@@ -132,9 +152,7 @@ export async function sendTelegramPhoto(env, chatId, pngBytes, caption = '') {
     body: form,
   });
   const data = await res.json();
-  if (!res.ok || !data.ok) {
-    throw new Error(`Telegram sendPhoto failed: ${data.description || res.status}`);
-  }
+  if (!res.ok || !data.ok) throw new Error(`Telegram sendPhoto failed: ${data.description || res.status}`);
   return data.result;
 }
 
@@ -151,9 +169,7 @@ export async function sendTelegramDocument(env, chatId, content, filename, capti
     body: form,
   });
   const data = await res.json();
-  if (!res.ok || !data.ok) {
-    throw new Error(`Telegram sendDocument failed: ${data.description || res.status}`);
-  }
+  if (!res.ok || !data.ok) throw new Error(`Telegram sendDocument failed: ${data.description || res.status}`);
   return data.result;
 }
 
@@ -193,7 +209,8 @@ export async function sendTransactionAlert(env, chatId, source, tx, groupInfo = 
 
 export async function sendNotifyEvent(env, event) {
   const { type, source, groupInfo } = event;
-  const chatId = source.chat_id;
+  const chatId = source?.chat_id;
+  if (!chatId || String(chatId) === 'admin') return;
 
   if (type === 'initial_summary') {
     const name = escapeHtml(source.alias_name || groupInfo?.group_name || 'Quỹ Cake');
@@ -240,10 +257,7 @@ function parseCommand(text, configuredBotUsername) {
     if (targetBot.toLowerCase() !== expected) return null;
   }
 
-  return {
-    command: rawCommand.toLowerCase(),
-    args: (rawArgs || '').trim(),
-  };
+  return { command: rawCommand.toLowerCase(), args: (rawArgs || '').trim() };
 }
 
 function getChatTitle(chat) {
@@ -252,18 +266,79 @@ function getChatTitle(chat) {
   return fullName || chat?.username || `Chat ${chat?.id}`;
 }
 
+function formatSourceCard(src) {
+  const statusIcon = src.is_active ? '▶️ Đang quét' : '⏸ Tạm dừng';
+  const notifyEnabled = Number(src.notify_enabled ?? 1) !== 0;
+  const intervalMin = Math.max(1, Number(src.scan_interval_minutes || 5));
+  const notifyMap = { all: 'Tất cả (Thu & Chi)', income: 'Chỉ Thu', expense: 'Chỉ Chi' };
+  const notifyLabel = notifyMap[src.notify_type] || 'Tất cả';
+  const historyLabel = Number(src.backfill_done) === 1 ? '✅ Đã đủ' : '⏳ Còn cũ hơn';
+
+  const text = [
+    `🏦 <b>#${src.id} — ${escapeHtml(src.alias_name || src.encoded_id)}</b>`,
+    `• Trạng thái quét: ${statusIcon} | Tần suất: <b>Mỗi ${formatIntervalLabel(intervalMin)}</b>`,
+    `• Báo tin GD mới: <b>${notifyEnabled ? '🔔 Đang bật' : '🔕 Đang tắt'}</b>`,
+    `• Số dư: <code>${escapeHtml(formatVND(src.balance ?? 0))}</code>`,
+    `• Lọc thông báo: <b>${notifyLabel}</b> | Ngưỡng ≥ <code>${escapeHtml(formatVND(src.min_amount ?? 0))}</code>`,
+    `• Lịch sử: ${historyLabel} (${src.tx_count ?? 0} GD)`,
+  ].join('\n');
+
+  const nextType = src.notify_type === 'all' ? 'income' : src.notify_type === 'income' ? 'expense' : 'all';
+  const minSteps = [0, 50000, 100000, 500000];
+  const curIdx = minSteps.indexOf(Number(src.min_amount || 0));
+  const nextMin = minSteps[(curIdx + 1) % minSteps.length];
+
+  const intervalSteps = [1, 5, 10, 15, 30, 60];
+  const curIntIdx = intervalSteps.indexOf(intervalMin);
+  const nextInterval = intervalSteps[(curIntIdx + 1) % intervalSteps.length];
+
+  const keyboard = [
+    [
+      { text: src.is_active ? '⏸ Tạm dừng quét' : '▶️ Bật quét', callback_data: `cfg:toggle:${src.id}` },
+      { text: notifyEnabled ? '🔔 Báo tin: Bật' : '🔕 Báo tin: Tắt', callback_data: `cfg:notify:${src.id}` },
+    ],
+    [
+      { text: `⏱ Tần suất: ${intervalMin}p → ${nextInterval}p`, callback_data: `cfg:interval:${src.id}:${nextInterval}` },
+      { text: `🔄 Loại: ${src.notify_type}`, callback_data: `cfg:type:${src.id}:${nextType}` },
+    ],
+    [
+      { text: `💰 Ngưỡng → ${formatVND(nextMin)}`, callback_data: `cfg:min:${src.id}:${nextMin}` },
+      { text: '📥 Tải thêm lịch sử', callback_data: `cfg:backfill:${src.id}` },
+    ],
+    [
+      { text: '🔍 Quét quỹ này', callback_data: `cfg:scan:${src.id}` },
+      { text: '🗑 Xóa quỹ', callback_data: `cfg:del:${src.id}` },
+    ],
+  ];
+
+  return { text, reply_markup: { inline_keyboard: keyboard } };
+}
+
+async function handleListConfig(env, chatId, deps) {
+  const sources = await deps.getSourcesStatus(env, String(chatId));
+  if (!sources || sources.length === 0) {
+    await sendMessage(env, chatId, '📭 Chưa có quỹ nào. Dùng <code>/add &lt;url_cake&gt;</code> để thêm quỹ ngay trên Telegram.');
+    return;
+  }
+
+  for (const src of sources) {
+    const card = formatSourceCard(src);
+    await sendMessage(env, chatId, card.text, { reply_markup: card.reply_markup });
+  }
+}
+
 async function handleMenu(env, chatId) {
   try { await registerBotCommands(env); } catch {}
   const text = [
     `👋 <b>Cake Statement Monitor — Bảng điều khiển</b>`,
-    `Chọn nhanh tác vụ bên dưới hoặc gõ <code>/</code> để xem toàn bộ lệnh.`,
+    `Bạn có thể cấu hình toàn bộ trực tiếp trên Telegram hoặc mở Web Dashboard.`,
   ].join('\n');
 
   await sendMessage(env, chatId, text, {
     reply_markup: {
       inline_keyboard: [
         [
-          { text: '💳 Trạng thái quỹ', callback_data: 'cmd:status' },
+          { text: '⚙️ Cấu hình quỹ (/list)', callback_data: 'cmd:list' },
           { text: '🔍 Quét ngay', callback_data: 'cmd:scan' },
         ],
         [
@@ -287,7 +362,7 @@ async function handleConfig(request, env, chat) {
 
   const magicLink = await createMagicLink(
     baseUrl,
-    { chat_id: chatId, chat_type: chatType, chat_title: chatTitle },
+    { role: 'chat', chat_id: chatId, chat_type: chatType, chat_title: chatTitle },
     env.AUTH_SECRET,
     DEFAULT_MAGIC_LINK_TTL
   );
@@ -298,11 +373,10 @@ async function handleConfig(request, env, chat) {
     : '';
 
   const text = [
-    `⚙️ <b>Giao diện Cấu hình &amp; Báo cáo</b>`,
-    `Truy cập Web UI tại đây (hiệu lực 24 giờ):`,
-    `🔗 <a href="${escapeHtml(magicLink)}">Mở trang quản lý quỹ</a>`,
-    groupNotice,
-  ].filter(Boolean).join('\n');
+    `⚙️ <b>Giao diện Web Dashboard &amp; Cấu hình</b>`,
+    `🔗 <a href="${escapeHtml(magicLink)}">Mở trang quản lý quỹ</a> (hiệu lực 24 giờ)`,
+    `💡 Hoặc gõ /list để cấu hình trực tiếp ngay trên Telegram.${groupNotice}`,
+  ].join('\n');
 
   await sendMessage(env, chatId, text);
 }
@@ -339,8 +413,7 @@ async function handleExportCommand(env, chatId, periodArg, deps) {
   const startTs = getVnPeriodStartSec(period);
   const rows = await deps.getExportRows(env, String(chatId), startTs);
   const csv = generateCsvString(rows);
-  const filename = `cake-statement-${period}.csv`;
-  await sendTelegramDocument(env, chatId, csv, filename, `📥 File sao kê CSV (${rows.length} giao dịch).`);
+  await sendTelegramDocument(env, chatId, csv, `cake-statement-${period}.csv`, `📥 File sao kê CSV (${rows.length} giao dịch).`);
 }
 
 async function handleSearchCommand(env, chatId, keyword, deps) {
@@ -377,11 +450,130 @@ async function handleAdd(env, message, args, deps) {
     await sendMessage(
       env,
       chatId,
-      `✅ Đã thêm quỹ <b>${sourceName}</b> (Số dư: <code>${escapeHtml(formatVND(result?.balance ?? 0))}</code>).\nDùng /config để mở Web Dashboard.`
+      `✅ Đã thêm quỹ <b>#${result.id} — ${sourceName}</b> (Số dư: <code>${escapeHtml(formatVND(result?.balance ?? 0))}</code>).\nGõ /list để chỉnh tần suất quét, bật/tắt báo tin, lọc thông báo hoặc tải đủ lịch sử.`
     );
   } catch (err) {
     await sendMessage(env, chatId, `❌ Không thể thêm quỹ: ${escapeHtml(err.message)}`);
   }
+}
+
+async function handleRenameCommand(env, chatId, args, deps) {
+  const m = args.match(/^(\d+)\s+(.+)$/);
+  if (!m) {
+    await sendMessage(env, chatId, '❗ Cú pháp: <code>/ten &lt;id&gt; &lt;tên mới&gt;</code>\nVí dụ: <code>/ten 1 Quỹ OCC</code> (xem ID bằng /list)');
+    return;
+  }
+  const updated = await deps.updateSource(env, Number(m[1]), String(chatId), { aliasName: m[2].trim() });
+  if (!updated) {
+    await sendMessage(env, chatId, `❌ Không tìm thấy quỹ #${m[1]}.`);
+    return;
+  }
+  await sendMessage(env, chatId, `✅ Đã đổi tên quỹ #${updated.id} thành <b>${escapeHtml(updated.alias_name)}</b>.`);
+}
+
+async function handleFilterCommand(env, chatId, args, deps) {
+  const parts = args.split(/\s+/).filter(Boolean);
+  if (parts.length < 2 || !/^\d+$/.test(parts[0])) {
+    await sendMessage(env, chatId, '❗ Cú pháp: <code>/loc &lt;id&gt; &lt;all|thu|chi&gt; [ngưỡng_vnd]</code>\nVí dụ: <code>/loc 1 thu 50000</code>');
+    return;
+  }
+  const id = Number(parts[0]);
+  const rawType = parts[1].toLowerCase();
+  const typeMap = { all: 'all', tatca: 'all', thu: 'income', income: 'income', chi: 'expense', expense: 'expense' };
+  const notifyType = typeMap[rawType];
+  if (!notifyType) {
+    await sendMessage(env, chatId, '❗ Loại thông báo phải là: <code>all</code>, <code>thu</code> hoặc <code>chi</code>.');
+    return;
+  }
+  const minAmount = parts[2] !== undefined ? Math.max(0, Number(parts[2]) || 0) : undefined;
+  const updated = await deps.updateSource(env, id, String(chatId), { notifyType, minAmount });
+  if (!updated) {
+    await sendMessage(env, chatId, `❌ Không tìm thấy quỹ #${id}.`);
+    return;
+  }
+  await sendMessage(
+    env,
+    chatId,
+    `✅ Đã cập nhật lọc quỹ #${updated.id}: <b>${updated.notify_type}</b>, ngưỡng ≥ <code>${escapeHtml(formatVND(updated.min_amount))}</code>.`
+  );
+}
+
+async function handleIntervalCommand(env, chatId, args, deps) {
+  const parts = args.split(/\s+/).filter(Boolean);
+  if (parts.length < 2 || !/^\d+$/.test(parts[0]) || !/^\d+$/.test(parts[1])) {
+    await sendMessage(env, chatId, '❗ Cú pháp: <code>/tansuat &lt;id&gt; &lt;số_phút&gt;</code> (từ 1 đến 1440 phút)\nVí dụ: <code>/tansuat 1 10</code>');
+    return;
+  }
+  const id = Number(parts[0]);
+  const minutes = Math.min(1440, Math.max(1, Number(parts[1])));
+  const updated = await deps.updateSource(env, id, String(chatId), { scanIntervalMinutes: minutes });
+  if (!updated) {
+    await sendMessage(env, chatId, `❌ Không tìm thấy quỹ #${id}.`);
+    return;
+  }
+  await sendMessage(
+    env,
+    chatId,
+    `✅ Đã đặt tần suất quét quỹ #${updated.id} (<b>${escapeHtml(updated.alias_name)}</b>): <b>Mỗi ${formatIntervalLabel(updated.scan_interval_minutes)}</b>.`
+  );
+}
+
+async function handleNotifyToggleCommand(env, chatId, args, deps) {
+  const parts = args.split(/\s+/).filter(Boolean);
+  if (parts.length < 2 || !/^\d+$/.test(parts[0])) {
+    await sendMessage(env, chatId, '❗ Cú pháp: <code>/baotin &lt;id&gt; &lt;on|off&gt;</code>\nVí dụ: <code>/baotin 1 on</code> hoặc <code>/baotin 1 off</code>');
+    return;
+  }
+  const id = Number(parts[0]);
+  const flag = parts[1].toLowerCase();
+  let notifyEnabled;
+  if (['on', 'bat', '1', 'true'].includes(flag)) notifyEnabled = true;
+  else if (['off', 'tat', '0', 'false'].includes(flag)) notifyEnabled = false;
+  else {
+    await sendMessage(env, chatId, '❗ Giá trị phải là <code>on</code> (bật) hoặc <code>off</code> (tắt).');
+    return;
+  }
+  const updated = await deps.updateSource(env, id, String(chatId), { notifyEnabled });
+  if (!updated) {
+    await sendMessage(env, chatId, `❌ Không tìm thấy quỹ #${id}.`);
+    return;
+  }
+  await sendMessage(
+    env,
+    chatId,
+    notifyEnabled
+      ? `🔔 Đã <b>bật</b> gửi tin nhắn khi có giao dịch mới cho quỹ #${updated.id} (<b>${escapeHtml(updated.alias_name)}</b>).`
+      : `🔕 Đã <b>tắt</b> gửi tin nhắn giao dịch mới cho quỹ #${updated.id} (<b>${escapeHtml(updated.alias_name)}</b>). Quỹ vẫn được quét ngầm để cập nhật báo cáo.`
+  );
+}
+
+async function handleDeleteCommand(env, chatId, args, deps) {
+  const id = Number(args.trim());
+  if (!id) {
+    await sendMessage(env, chatId, '❗ Cú pháp: <code>/xoa &lt;id&gt;</code> (xem ID bằng /list)');
+    return;
+  }
+  await deps.deleteSource(env, id, String(chatId));
+  await sendMessage(env, chatId, `🗑 Đã xóa quỹ #${id} (nếu tồn tại).`);
+}
+
+async function handleBackfillCommand(env, chatId, args, deps) {
+  const id = Number(args.trim());
+  if (!id) {
+    await sendMessage(env, chatId, '❗ Cú pháp: <code>/backfill &lt;id&gt;</code> (xem ID bằng /list)');
+    return;
+  }
+  await sendMessage(env, chatId, `⏳ Đang tải thêm lịch sử cũ cho quỹ #${id}...`);
+  const res = await deps.backfillSource(env, id, String(chatId));
+  if (!res) {
+    await sendMessage(env, chatId, `❌ Không tìm thấy quỹ #${id}.`);
+    return;
+  }
+  await sendMessage(
+    env,
+    chatId,
+    `✅ Đã tải thêm <b>${res.insertedCount || 0}</b> giao dịch (${res.pagesFetched || 0} trang). ${res.hasMore ? 'Vẫn còn lịch sử cũ hơn, bấm /backfill lại để tải tiếp.' : '🎉 Đã tải đủ 100% lịch sử!'}`
+  );
 }
 
 async function handleStatus(env, chatId, deps) {
@@ -393,10 +585,12 @@ async function handleStatus(env, chatId, deps) {
 
   const lines = [`📊 <b>Trạng thái các quỹ Cake đang theo dõi</b>`, ''];
   for (const src of sources) {
-    const statusIcon = src.is_active ? '🔔' : '⏸';
+    const statusIcon = src.is_active ? '▶️' : '⏸';
+    const notifyIcon = Number(src.notify_enabled ?? 1) !== 0 ? '🔔' : '🔕';
+    const intervalLabel = formatIntervalLabel(src.scan_interval_minutes || 5);
     const name = escapeHtml(src.alias_name || src.encoded_id);
     lines.push(
-      `${statusIcon} <b>${name}</b>`,
+      `${statusIcon} ${notifyIcon} <b>#${src.id} — ${name}</b> (mỗi ${intervalLabel})`,
       `• Số dư: <code>${escapeHtml(formatVND(src.balance ?? 0))}</code>`,
       `• 🟢 Tổng thu: <code>${escapeHtml(formatVND(src.total_income ?? 0))}</code> | 🔴 Tổng chi: <code>${escapeHtml(formatVND(src.total_expense ?? 0))}</code>`,
       `• 🕒 Quét gần nhất: ${escapeHtml(formatDateTimeVN(src.last_scan_at))}`,
@@ -439,10 +633,10 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
   }
 
   const processUpdate = async () => {
-    // Handle Inline Keyboard Callback Query
     if (update?.callback_query) {
       const cq = update.callback_query;
       const chatId = cq.message?.chat?.id;
+      const messageId = cq.message?.message_id;
       const data = cq.data || '';
       if (env.TELEGRAM_BOT_TOKEN) {
         await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
@@ -452,11 +646,62 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
         }).catch(() => {});
       }
       if (!chatId) return;
-      if (data === 'cmd:status') await handleStatus(env, chatId, deps);
+
+      if (data === 'cmd:list') await handleListConfig(env, chatId, deps);
+      else if (data === 'cmd:status') await handleStatus(env, chatId, deps);
       else if (data === 'cmd:scan') await handleScan(env, chatId, deps);
       else if (data.startsWith('cmd:report:')) await handlePeriodReport(env, chatId, data.split(':')[2], deps);
       else if (data.startsWith('cmd:bieudo:')) await handleChartCommand(env, chatId, data.split(':')[2], deps);
       else if (data.startsWith('cmd:xuat:')) await handleExportCommand(env, chatId, data.split(':')[2], deps);
+      else if (data.startsWith('cfg:')) {
+        const [, action, idStr, val] = data.split(':');
+        const id = Number(idStr);
+        if (action === 'toggle') {
+          const cur = await deps.getSource(env, id, String(chatId));
+          if (cur) {
+            const updated = await deps.updateSource(env, id, String(chatId), { isActive: !cur.is_active });
+            const card = formatSourceCard({ ...updated, tx_count: cur.tx_count });
+            await editMessageText(env, chatId, messageId, card.text, { reply_markup: card.reply_markup });
+          }
+        } else if (action === 'notify') {
+          const cur = await deps.getSource(env, id, String(chatId));
+          if (cur) {
+            const nextNotify = Number(cur.notify_enabled ?? 1) === 0;
+            const updated = await deps.updateSource(env, id, String(chatId), { notifyEnabled: nextNotify });
+            const card = formatSourceCard({ ...updated, tx_count: cur.tx_count });
+            await editMessageText(env, chatId, messageId, card.text, { reply_markup: card.reply_markup });
+          }
+        } else if (action === 'interval') {
+          const cur = await deps.getSource(env, id, String(chatId));
+          if (cur) {
+            const updated = await deps.updateSource(env, id, String(chatId), { scanIntervalMinutes: Number(val) });
+            const card = formatSourceCard({ ...updated, tx_count: cur.tx_count });
+            await editMessageText(env, chatId, messageId, card.text, { reply_markup: card.reply_markup });
+          }
+        } else if (action === 'type') {
+          const cur = await deps.getSource(env, id, String(chatId));
+          if (cur) {
+            const updated = await deps.updateSource(env, id, String(chatId), { notifyType: val });
+            const card = formatSourceCard({ ...updated, tx_count: cur.tx_count });
+            await editMessageText(env, chatId, messageId, card.text, { reply_markup: card.reply_markup });
+          }
+        } else if (action === 'min') {
+          const cur = await deps.getSource(env, id, String(chatId));
+          if (cur) {
+            const updated = await deps.updateSource(env, id, String(chatId), { minAmount: Number(val) });
+            const card = formatSourceCard({ ...updated, tx_count: cur.tx_count });
+            await editMessageText(env, chatId, messageId, card.text, { reply_markup: card.reply_markup });
+          }
+        } else if (action === 'backfill') {
+          await handleBackfillCommand(env, chatId, idStr, deps);
+        } else if (action === 'scan') {
+          const res = await deps.scanOneSource(env, id, String(chatId));
+          await sendMessage(env, chatId, `✅ Quét xong quỹ #${id}: +${res?.insertedCount || 0} giao dịch mới.`);
+        } else if (action === 'del') {
+          await deps.deleteSource(env, id, String(chatId));
+          await editMessageText(env, chatId, messageId, `🗑 Đã xóa quỹ #${id}.`);
+        }
+      }
       return;
     }
 
@@ -473,11 +718,33 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
         case 'menu':
           await handleMenu(env, chatId);
           break;
+        case 'list':
+        case 'sources':
+          await handleListConfig(env, chatId, deps);
+          break;
         case 'config':
           await handleConfig(request, env, message.chat);
           break;
         case 'add':
           await handleAdd(env, message, parsed.args, deps);
+          break;
+        case 'ten':
+          await handleRenameCommand(env, chatId, parsed.args, deps);
+          break;
+        case 'loc':
+          await handleFilterCommand(env, chatId, parsed.args, deps);
+          break;
+        case 'tansuat':
+          await handleIntervalCommand(env, chatId, parsed.args, deps);
+          break;
+        case 'baotin':
+          await handleNotifyToggleCommand(env, chatId, parsed.args, deps);
+          break;
+        case 'xoa':
+          await handleDeleteCommand(env, chatId, parsed.args, deps);
+          break;
+        case 'backfill':
+          await handleBackfillCommand(env, chatId, parsed.args, deps);
           break;
         case 'status':
           await handleStatus(env, chatId, deps);

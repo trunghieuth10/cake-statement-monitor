@@ -44,6 +44,7 @@ async function importHmacKey(secret, usages) {
 export async function signMagicToken(payload, secret, ttlSeconds = 86400) {
   const now = Math.floor(Date.now() / 1000);
   const normalizedPayload = {
+    role: payload.role || 'chat',
     chat_id: String(payload.chat_id),
     chat_type: payload.chat_type || 'private',
     chat_title: payload.chat_title || '',

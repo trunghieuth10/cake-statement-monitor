@@ -4,6 +4,7 @@ import { fetchCakeStatement } from '../cake/parser.js';
 import {
   getActiveSources,
   getSourceById,
+  getSourceByIdAdmin,
   loadRecentTxHashes,
   insertTransactionsBatch,
   updateSourceScanState,
@@ -16,12 +17,20 @@ const DEFAULT_MAX_PAGES_INITIAL = 5;
 const DEFAULT_MAX_PAGES_INCREMENTAL = 3;
 const MAX_SOURCES_PER_CRON = 5;
 
-function shouldNotifyTx(source, tx) {
-  const notifyType = source.notify_type || 'all';
+export function shouldNotifyTx(source, tx) {
+  if (Number(source?.notify_enabled ?? 1) === 0) return false;
+  const notifyType = source?.notify_type || 'all';
   if (notifyType !== 'all' && tx.txType !== notifyType) return false;
-  const minAmount = Number(source.min_amount || 0);
+  const minAmount = Number(source?.min_amount || 0);
   if (minAmount > 0 && Math.abs(tx.amount) < minAmount) return false;
   return true;
+}
+
+export function isSourceDueForScan(source, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!source || Number(source.is_active ?? 1) === 0) return false;
+  if (!source.last_scan_at) return true;
+  const intervalMin = Math.max(1, Number(source.scan_interval_minutes || 5));
+  return (nowSec - Number(source.last_scan_at)) >= (intervalMin * 60 - 15);
 }
 
 export async function scanSingleSource(env, source, options = {}) {
@@ -73,7 +82,7 @@ export async function scanSingleSource(env, source, options = {}) {
 
     if (typeof notifyCallback === 'function') {
       if (isInitialSync) {
-        if (sendInitialSummary && orderedNewTxs.length > 0) {
+        if (sendInitialSummary && orderedNewTxs.length > 0 && Number(source.notify_enabled ?? 1) !== 0) {
           await notifyCallback({
             type: 'initial_summary',
             source,
@@ -202,14 +211,16 @@ export async function runScheduledScan(env, options = {}) {
     throw new Error('Thiếu D1 binding `env.DB`.');
   }
 
-  const { sourceId = null, chatId = null } = options;
+  const { sourceId = null, chatId = null, dueOnly = false } = options;
 
   let activeSources = [];
-  if (sourceId !== null && sourceId !== undefined && chatId !== null) {
-    const one = await getSourceById(env.DB, sourceId, chatId);
+  if (sourceId !== null && sourceId !== undefined) {
+    const one = chatId !== null
+      ? await getSourceById(env.DB, sourceId, chatId)
+      : await getSourceByIdAdmin(env.DB, sourceId);
     if (one) activeSources = [one];
   } else {
-    activeSources = await getActiveSources(env.DB, chatId, MAX_SOURCES_PER_CRON);
+    activeSources = await getActiveSources(env.DB, chatId, MAX_SOURCES_PER_CRON, { dueOnly });
   }
 
   const results = [];

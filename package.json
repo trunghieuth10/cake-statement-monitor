@@ -1,6 +1,6 @@
 {
   "name": "cake-statement-monitor",
-  "version": "1.1.0",
+  "version": "1.2.0",
   "private": true,
   "type": "module",
   "scripts": {
@@ -18,7 +18,10 @@
         "description": "Token của Bot Telegram lấy từ @BotFather."
       },
       "AUTH_SECRET": {
-        "description": "Chuỗi bí mật ký Magic Link truy cập Web Dashboard (tạo bằng `openssl rand -hex 32`)."
+        "description": "Chuỗi bí mật ký Magic Link & phiên Admin (tạo bằng `openssl rand -hex 32`)."
+      },
+      "ADMIN_PASSWORD": {
+        "description": "Mật khẩu đăng nhập Admin Web Dashboard (tùy chọn; nếu bỏ trống hệ thống tự sinh và lưu trong D1)."
       }
     }
   },

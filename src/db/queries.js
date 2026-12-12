@@ -1,8 +1,15 @@
+// src/db/queries.js
 
 let schemaReadyPromise = null;
 
 export function resetSchemaCache() {
   schemaReadyPromise = null;
+}
+
+export function clampScanInterval(minutes, fallback = 5) {
+  const n = Math.trunc(Number(minutes));
+  if (!Number.isFinite(n) || n < 1) return fallback;
+  return Math.min(1440, n);
 }
 
 export async function ensureSchema(db) {
@@ -27,6 +34,8 @@ export async function ensureSchema(db) {
           total_expense INTEGER NOT NULL DEFAULT 0,
           notify_type TEXT NOT NULL DEFAULT 'all',
           min_amount INTEGER NOT NULL DEFAULT 0,
+          notify_enabled INTEGER NOT NULL DEFAULT 1,
+          scan_interval_minutes INTEGER NOT NULL DEFAULT 5,
           is_active INTEGER NOT NULL DEFAULT 1,
           is_initial_sync INTEGER NOT NULL DEFAULT 1,
           backfill_cursor TEXT,
@@ -55,6 +64,11 @@ export async function ensureSchema(db) {
           FOREIGN KEY (source_id) REFERENCES cake_sources(id) ON DELETE CASCADE,
           UNIQUE (source_id, tx_hash)
         )`),
+        db.prepare(`CREATE TABLE IF NOT EXISTS app_settings (
+          key TEXT PRIMARY KEY,
+          value TEXT NOT NULL,
+          updated_at INTEGER NOT NULL DEFAULT (unixepoch())
+        )`),
         db.prepare(`CREATE TABLE IF NOT EXISTS scan_logs (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           source_id INTEGER NOT NULL,
@@ -82,6 +96,12 @@ export async function ensureSchema(db) {
       if (!colNames.has('backfill_done')) {
         await db.prepare(`ALTER TABLE cake_sources ADD COLUMN backfill_done INTEGER NOT NULL DEFAULT 0`).run();
       }
+      if (!colNames.has('scan_interval_minutes')) {
+        await db.prepare(`ALTER TABLE cake_sources ADD COLUMN scan_interval_minutes INTEGER NOT NULL DEFAULT 5`).run();
+      }
+      if (!colNames.has('notify_enabled')) {
+        await db.prepare(`ALTER TABLE cake_sources ADD COLUMN notify_enabled INTEGER NOT NULL DEFAULT 1`).run();
+      }
     } catch (err) {
       schemaReadyPromise = null;
       throw err;
@@ -90,8 +110,6 @@ export async function ensureSchema(db) {
 
   return schemaReadyPromise;
 }
-
-// src/db/queries.js
 
 const D1_BATCH_CHUNK_SIZE = 50;
 
@@ -120,29 +138,36 @@ export async function upsertCakeSource(db, {
   totalExpense = 0,
   notifyType = 'all',
   minAmount = 0,
+  notifyEnabled = true,
+  scanIntervalMinutes = 5,
 }) {
+  const interval = clampScanInterval(scanIntervalMinutes, 5);
+  const notifyFlag = notifyEnabled === false || notifyEnabled === 0 ? 0 : 1;
+
   const sql = `
     INSERT INTO cake_sources (
       chat_id, chat_type, chat_title, encoded_id, source_url,
       alias_name, owner_name, account_id, balance, total_income, total_expense,
-      notify_type, min_amount, is_active, is_initial_sync
+      notify_type, min_amount, notify_enabled, scan_interval_minutes, is_active, is_initial_sync
     )
-    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
+    VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, 1, 1)
     ON CONFLICT (chat_id, encoded_id) DO UPDATE SET
-      chat_type     = excluded.chat_type,
-      chat_title    = COALESCE(excluded.chat_title, cake_sources.chat_title),
-      source_url    = excluded.source_url,
-      alias_name    = COALESCE(excluded.alias_name, cake_sources.alias_name),
-      owner_name    = COALESCE(excluded.owner_name, cake_sources.owner_name),
-      account_id    = COALESCE(excluded.account_id, cake_sources.account_id),
-      balance       = excluded.balance,
-      total_income  = excluded.total_income,
-      total_expense = excluded.total_expense,
-      notify_type   = COALESCE(excluded.notify_type, cake_sources.notify_type),
-      min_amount    = COALESCE(excluded.min_amount, cake_sources.min_amount),
-      is_active     = 1,
-      last_error    = NULL,
-      updated_at    = unixepoch()
+      chat_type             = excluded.chat_type,
+      chat_title            = COALESCE(excluded.chat_title, cake_sources.chat_title),
+      source_url            = excluded.source_url,
+      alias_name            = COALESCE(excluded.alias_name, cake_sources.alias_name),
+      owner_name            = COALESCE(excluded.owner_name, cake_sources.owner_name),
+      account_id            = COALESCE(excluded.account_id, cake_sources.account_id),
+      balance               = excluded.balance,
+      total_income          = excluded.total_income,
+      total_expense         = excluded.total_expense,
+      notify_type           = COALESCE(excluded.notify_type, cake_sources.notify_type),
+      min_amount            = COALESCE(excluded.min_amount, cake_sources.min_amount),
+      notify_enabled        = excluded.notify_enabled,
+      scan_interval_minutes = excluded.scan_interval_minutes,
+      is_active             = 1,
+      last_error            = NULL,
+      updated_at            = unixepoch()
     RETURNING *;
   `;
 
@@ -161,17 +186,23 @@ export async function upsertCakeSource(db, {
       Math.trunc(Number(totalIncome) || 0),
       Math.trunc(Number(totalExpense) || 0),
       notifyType,
-      Math.trunc(Number(minAmount) || 0)
+      Math.trunc(Number(minAmount) || 0),
+      notifyFlag,
+      interval
     )
     .first();
 }
 
-export async function getActiveSources(db, chatId = null, limit = 10) {
+export async function getActiveSources(db, chatId = null, limit = 10, { dueOnly = false } = {}) {
+  const dueClause = dueOnly
+    ? `AND (last_scan_at IS NULL OR (unixepoch() - last_scan_at) >= (COALESCE(scan_interval_minutes, 5) * 60 - 15))`
+    : '';
+
   if (chatId !== null) {
     const { results } = await db
       .prepare(`
         SELECT * FROM cake_sources
-        WHERE is_active = 1 AND chat_id = ?
+        WHERE is_active = 1 AND chat_id = ? ${dueClause}
         ORDER BY COALESCE(last_scan_at, 0) ASC, id ASC
         LIMIT ?
       `)
@@ -183,7 +214,7 @@ export async function getActiveSources(db, chatId = null, limit = 10) {
   const { results } = await db
     .prepare(`
       SELECT * FROM cake_sources
-      WHERE is_active = 1
+      WHERE is_active = 1 ${dueClause}
       ORDER BY COALESCE(last_scan_at, 0) ASC, id ASC
       LIMIT ?
     `)
@@ -207,7 +238,7 @@ export async function getSourcesByChat(db, chatId) {
 
 export async function getSourceById(db, sourceId, chatId) {
   return await db
-    .prepare(`SELECT * FROM cake_sources WHERE id = ? AND chat_id = ?`)
+    .prepare(`SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count FROM cake_sources s WHERE s.id = ? AND s.chat_id = ?`)
     .bind(Number(sourceId), String(chatId))
     .first();
 }
@@ -217,6 +248,8 @@ export async function updateSourceSettings(db, sourceId, chatId, {
   notifyType,
   minAmount,
   isActive,
+  notifyEnabled,
+  scanIntervalMinutes,
 }) {
   const fields = [];
   const params = [];
@@ -236,6 +269,14 @@ export async function updateSourceSettings(db, sourceId, chatId, {
   if (isActive !== undefined) {
     fields.push('is_active = ?');
     params.push(isActive ? 1 : 0);
+  }
+  if (notifyEnabled !== undefined) {
+    fields.push('notify_enabled = ?');
+    params.push(notifyEnabled ? 1 : 0);
+  }
+  if (scanIntervalMinutes !== undefined) {
+    fields.push('scan_interval_minutes = ?');
+    params.push(clampScanInterval(scanIntervalMinutes, 5));
   }
 
   if (!fields.length) return null;
@@ -456,4 +497,62 @@ export async function updateSourceBackfillState(db, sourceId, { backfillCursor, 
     `)
     .bind(backfillCursor ?? null, backfillDone ? 1 : 0, Number(sourceId))
     .run();
+}
+
+export async function getSetting(db, key) {
+  const row = await db.prepare(`SELECT value FROM app_settings WHERE key = ?`).bind(key).first();
+  return row ? row.value : null;
+}
+
+export async function setSetting(db, key, value) {
+  return await db
+    .prepare(`INSERT INTO app_settings (key, value, updated_at) VALUES (?, ?, unixepoch()) ON CONFLICT(key) DO UPDATE SET value = excluded.value, updated_at = unixepoch()`)
+    .bind(key, String(value))
+    .run();
+}
+
+export async function getAllSources(db) {
+  const { results } = await db
+    .prepare(`
+      SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count
+      FROM cake_sources s
+      ORDER BY s.is_active DESC, s.created_at DESC
+    `)
+    .all();
+  return results || [];
+}
+
+export async function getSourceByIdAdmin(db, sourceId) {
+  return await db
+    .prepare(`SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count FROM cake_sources s WHERE s.id = ?`)
+    .bind(Number(sourceId))
+    .first();
+}
+
+export async function updateSourceSettingsAdmin(db, sourceId, {
+  aliasName,
+  notifyType,
+  minAmount,
+  isActive,
+  notifyEnabled,
+  scanIntervalMinutes,
+  chatId,
+}) {
+  const fields = [];
+  const params = [];
+  if (aliasName !== undefined) { fields.push('alias_name = ?'); params.push(aliasName); }
+  if (notifyType !== undefined && ['all', 'income', 'expense'].includes(notifyType)) { fields.push('notify_type = ?'); params.push(notifyType); }
+  if (minAmount !== undefined) { fields.push('min_amount = ?'); params.push(Math.max(0, Math.trunc(Number(minAmount) || 0))); }
+  if (isActive !== undefined) { fields.push('is_active = ?'); params.push(isActive ? 1 : 0); }
+  if (notifyEnabled !== undefined) { fields.push('notify_enabled = ?'); params.push(notifyEnabled ? 1 : 0); }
+  if (scanIntervalMinutes !== undefined) { fields.push('scan_interval_minutes = ?'); params.push(clampScanInterval(scanIntervalMinutes, 5)); }
+  if (chatId !== undefined && String(chatId).trim()) { fields.push('chat_id = ?'); params.push(String(chatId).trim()); }
+  if (!fields.length) return null;
+  fields.push('updated_at = unixepoch()');
+  params.push(Number(sourceId));
+  return await db.prepare(`UPDATE cake_sources SET ${fields.join(', ')} WHERE id = ? RETURNING *;`).bind(...params).first();
+}
+
+export async function deleteCakeSourceAdmin(db, sourceId) {
+  return await db.prepare(`DELETE FROM cake_sources WHERE id = ?`).bind(Number(sourceId)).run();
 }

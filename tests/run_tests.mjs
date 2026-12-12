@@ -16,6 +16,7 @@ import {
 import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
 import { generateCsvString } from '../src/api/analytics.js';
 import { renderBarChartPng } from '../src/cake/chart-png.js';
+import { shouldNotifyTx, isSourceDueForScan } from '../src/cron/scanner.js';
 
 test('1. extractEncodedId validate URL statement.cake.vn & chống SSRF', () => {
   const id = 'Mx8jEHJAKgl7aPbMZeluwcvo7Rv0CAwOnn1fGXAVx_5eFzy7ehomrUXOFBQ';
@@ -67,7 +68,7 @@ test('4. computeTxHash tạo SHA-256 ổn định chống trùng lặp', async (
   assert.notEqual(h1, h3);
 });
 
-test('5. HMAC-SHA256 Magic Token ký, xác thực, hết hạn và chống giả mạo', async () => {
+test('5. HMAC-SHA256 Magic Token & Admin Token ký, xác thực, hết hạn và chống giả mạo', async () => {
   const secret = 'test-secret-key-2026';
   const token = await signMagicToken(
     { chat_id: '-100123456789', chat_type: 'supergroup', chat_title: 'Nhóm Quỹ Ăn Trưa' },
@@ -79,6 +80,17 @@ test('5. HMAC-SHA256 Magic Token ký, xác thực, hết hạn và chống giả
   assert.equal(ok.valid, true);
   assert.equal(ok.payload.chat_id, '-100123456789');
   assert.equal(ok.payload.chat_title, 'Nhóm Quỹ Ăn Trưa');
+  assert.equal(ok.payload.role, 'chat');
+
+  const adminToken = await signMagicToken(
+    { chat_id: 'admin', chat_type: 'admin', chat_title: 'Quản trị viên (Admin)', role: 'admin' },
+    secret,
+    3600
+  );
+  const okAdmin = await verifyMagicToken(adminToken, secret);
+  assert.equal(okAdmin.valid, true);
+  assert.equal(okAdmin.payload.role, 'admin');
+  assert.equal(okAdmin.payload.chat_id, 'admin');
 
   const badSecret = await verifyMagicToken(token, 'wrong-secret');
   assert.equal(badSecret.valid, false);
@@ -118,4 +130,19 @@ test('7. renderBarChartPng tạo file PNG hợp lệ thuần JS (PNG signature +
   assert.ok(png.length > 1000);
   // PNG Magic Bytes: 137 80 78 71 13 10 26 10
   assert.deepEqual([...png.subarray(0, 8)], [137, 80, 78, 71, 13, 10, 26, 10]);
+});
+
+test('8. shouldNotifyTx & isSourceDueForScan kiểm tra notify_enabled và scan_interval_minutes', () => {
+  const txInc = { txType: 'income', amount: 100000 };
+  const txSmall = { txType: 'income', amount: 10000 };
+
+  assert.equal(shouldNotifyTx({ notify_enabled: 1, notify_type: 'all', min_amount: 0 }, txInc), true);
+  assert.equal(shouldNotifyTx({ notify_enabled: 0, notify_type: 'all', min_amount: 0 }, txInc), false);
+  assert.equal(shouldNotifyTx({ notify_enabled: 1, notify_type: 'income', min_amount: 50000 }, txSmall), false);
+
+  const now = 1_700_000_000;
+  assert.equal(isSourceDueForScan({ is_active: 1, scan_interval_minutes: 10, last_scan_at: null }, now), true);
+  assert.equal(isSourceDueForScan({ is_active: 1, scan_interval_minutes: 10, last_scan_at: now - 300 }, now), false);
+  assert.equal(isSourceDueForScan({ is_active: 1, scan_interval_minutes: 10, last_scan_at: now - 590 }, now), true);
+  assert.equal(isSourceDueForScan({ is_active: 0, scan_interval_minutes: 1, last_scan_at: now - 9999 }, now), false);
 });

@@ -27,10 +27,22 @@ function vnDateToEpoch(dateStr, endOfDay = false) {
   return Math.floor(Date.parse(`${dateStr}T${timePart}`) / 1000);
 }
 
-function buildFilterQuery(searchParams, chatId, tableAlias = 't') {
+function buildFilterQuery(searchParams, auth, tableAlias = 't') {
   const prefix = tableAlias ? `${tableAlias}.` : '';
-  const conditions = [`${prefix}chat_id = ?`];
-  const params = [String(chatId)];
+  const conditions = [];
+  const params = [];
+  if (auth?.role !== 'admin') {
+    conditions.push(`${prefix}chat_id = ?`);
+    params.push(String(auth.chat_id));
+  } else {
+    const filterChat = searchParams.get('chat_id')?.trim();
+    if (filterChat && filterChat !== 'all') {
+      conditions.push(`${prefix}chat_id = ?`);
+      params.push(filterChat);
+    } else {
+      conditions.push('1 = 1');
+    }
+  }
 
   const sourceId = searchParams.get('source_id')?.trim();
   if (sourceId && sourceId !== 'all') {
@@ -135,7 +147,7 @@ export async function handleGetTransactions(request, env, auth) {
     const limit = Number.isFinite(rawLimit) && rawLimit > 0 ? Math.min(rawLimit, MAX_LIMIT) : DEFAULT_LIMIT;
     const offset = (page - 1) * limit;
 
-    const { whereSql, params } = buildFilterQuery(searchParams, auth.chat_id, 't');
+    const { whereSql, params } = buildFilterQuery(searchParams, auth, 't');
 
     const countStmt = env.DB.prepare(
       `SELECT COUNT(*) AS total FROM transactions t WHERE ${whereSql}`
@@ -175,7 +187,7 @@ export async function handleGetAnalytics(request, env, auth) {
 
   try {
     const { searchParams } = new URL(request.url);
-    const { whereSql, params } = buildFilterQuery(searchParams, auth.chat_id, 't');
+    const { whereSql, params } = buildFilterQuery(searchParams, auth, 't');
 
     const summaryStmt = env.DB.prepare(
       `SELECT
@@ -190,10 +202,16 @@ export async function handleGetAnalytics(request, env, auth) {
 
     const sourceId = searchParams.get('source_id')?.trim();
     const hasSource = sourceId && sourceId !== 'all';
-    const balanceSql = hasSource
-      ? `SELECT COALESCE(SUM(balance), 0) AS current_balance FROM cake_sources WHERE chat_id = ? AND id = ?`
-      : `SELECT COALESCE(SUM(balance), 0) AS current_balance FROM cake_sources WHERE chat_id = ?`;
-    const balanceParams = hasSource ? [String(auth.chat_id), Number(sourceId)] : [String(auth.chat_id)];
+    let balanceSql = 'SELECT COALESCE(SUM(balance), 0) AS current_balance FROM cake_sources WHERE 1 = 1';
+    const balanceParams = [];
+    if (auth?.role !== 'admin') {
+      balanceSql += ' AND chat_id = ?';
+      balanceParams.push(String(auth.chat_id));
+    }
+    if (hasSource) {
+      balanceSql += ' AND id = ?';
+      balanceParams.push(Number(sourceId));
+    }
     const balanceStmt = env.DB.prepare(balanceSql).bind(...balanceParams);
 
     const dailyStmt = env.DB.prepare(
@@ -283,7 +301,7 @@ export async function handleExportCsv(request, env, auth) {
 
   try {
     const { searchParams } = new URL(request.url);
-    const { whereSql, params } = buildFilterQuery(searchParams, auth.chat_id, 't');
+    const { whereSql, params } = buildFilterQuery(searchParams, auth, 't');
 
     const { results } = await env.DB.prepare(
       `SELECT
