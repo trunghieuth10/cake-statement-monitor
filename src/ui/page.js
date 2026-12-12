@@ -233,8 +233,11 @@ export function renderAppHtml(initialContext = {}) {
               <h2 class="text-sm font-bold text-slate-900">Chi tiết giao dịch</h2>
               <p id="tx-table-subtitle" class="text-xs text-slate-500">0 giao dịch</p>
             </div>
-            <div class="flex items-center gap-2">
-              <button id="btn-open-import" type="button" class="px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700">
+            <div class="flex flex-wrap items-center gap-2">
+              <button id="btn-open-resend" type="button" class="px-3 py-2 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800">
+                Gửi lại Tele
+              </button>
+              <button id="btn-open-import" type="button" class="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700">
                 + Import cũ
               </button>
               <button id="btn-export-csv" type="button" class="px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-emerald-700">
@@ -246,6 +249,9 @@ export function renderAppHtml(initialContext = {}) {
             <table class="min-w-full divide-y divide-slate-200 text-sm">
               <thead class="bg-slate-50 text-slate-500 text-xs uppercase">
                 <tr>
+                  <th id="th-tx-select" class="px-3 py-3 text-center w-9">
+                    <input id="tx-select-all" type="checkbox" class="w-4 h-4 rounded border-slate-300 text-cake-600" />
+                  </th>
                   <th class="px-4 py-3 text-left">Thời gian</th>
                   <th class="px-4 py-3 text-left">Quỹ</th>
                   <th class="px-4 py-3 text-left">Loại</th>
@@ -491,6 +497,38 @@ export function renderAppHtml(initialContext = {}) {
     </div>
   </div>
 
+
+  <!-- Modal: Resend Transactions to Telegram -->
+  <div id="tx-resend-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-md w-full p-6 space-y-4">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="text-base font-bold text-slate-900">Gửi lại giao dịch lên Telegram</h3>
+          <p id="resend-count-label" class="text-xs text-slate-500 mt-0.5">Đang chọn 0 giao dịch</p>
+        </div>
+        <button type="button" id="btn-close-resend-modal" class="text-slate-400 hover:text-slate-600 text-lg font-bold">&times;</button>
+      </div>
+      <form id="tx-resend-form" class="space-y-3">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Nơi nhận tin nhắn</label>
+          <select id="resend-target" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+            <option value="source">Nhóm / Tele quản lý của quỹ</option>
+            <option value="self">Chính tôi / Tele Admin</option>
+            <option value="custom">Nhập Chat ID tùy chọn</option>
+          </select>
+        </div>
+        <div id="resend-custom-wrap" class="hidden">
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Telegram Chat ID / Group ID</label>
+          <input id="resend-custom-chat-id" type="text" placeholder="VD: 554395315 hoặc -100123456789" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm font-mono" />
+        </div>
+        <div class="flex justify-end gap-2 pt-2">
+          <button type="button" id="btn-cancel-resend-modal" class="px-4 py-2 rounded-xl border border-slate-200 text-sm font-medium">Hủy</button>
+          <button type="submit" id="btn-submit-resend" class="px-4 py-2 rounded-xl bg-amber-600 hover:bg-amber-700 text-white text-sm font-semibold">Gửi ngay</button>
+        </div>
+      </form>
+    </div>
+  </div>
+
   <!-- Modal: Edit / Note Transaction -->
   <div id="tx-edit-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
     <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-md w-full p-6">
@@ -630,6 +668,8 @@ export function renderAppHtml(initialContext = {}) {
     const state = {
       sources: [],
       transactions: [],
+      selectedTxIds: new Set(),
+      resendIds: [],
       analytics: null,
       adminSettings: null,
       page: 1,
@@ -716,6 +756,8 @@ export function renderAppHtml(initialContext = {}) {
         scanAllBtn.classList.add('hidden');
         logoutBtn.classList.add('hidden');
         document.getElementById('btn-open-import').classList.add('hidden');
+        document.getElementById('btn-open-resend').classList.add('hidden');
+        document.getElementById('th-tx-select').classList.add('hidden');
         document.getElementById('th-tx-actions').classList.add('hidden');
         document.getElementById('fund-chat-id-wrap').classList.add('hidden');
         document.getElementById('btn-revoke-share').classList.add('hidden');
@@ -728,6 +770,8 @@ export function renderAppHtml(initialContext = {}) {
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
         document.getElementById('btn-open-import').classList.remove('hidden');
+        document.getElementById('btn-open-resend').classList.remove('hidden');
+        document.getElementById('th-tx-select').classList.remove('hidden');
         document.getElementById('th-tx-actions').classList.remove('hidden');
         document.getElementById('fund-chat-id-wrap').classList.remove('hidden');
         document.getElementById('btn-revoke-share').classList.remove('hidden');
@@ -741,6 +785,8 @@ export function renderAppHtml(initialContext = {}) {
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
         document.getElementById('btn-open-import').classList.remove('hidden');
+        document.getElementById('btn-open-resend').classList.remove('hidden');
+        document.getElementById('th-tx-select').classList.remove('hidden');
         document.getElementById('th-tx-actions').classList.remove('hidden');
         document.getElementById('fund-chat-id-wrap').classList.add('hidden');
         document.getElementById('btn-revoke-share').classList.add('hidden');
@@ -1001,19 +1047,24 @@ export function renderAppHtml(initialContext = {}) {
 
       const tbody = document.getElementById('tx-tbody');
       if (!state.transactions.length) {
-        tbody.innerHTML = '<tr><td colspan="7" class="px-4 py-8 text-center text-slate-400">Không có giao dịch nào</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">Không có giao dịch nào</td></tr>';
         return;
       }
       tbody.innerHTML = state.transactions.map(tx => {
         const isInc = tx.tx_type === 'income';
+        const checked = state.selectedTxIds.has(Number(tx.id)) ? 'checked' : '';
+        const selectCell = ROLE === 'viewer'
+          ? ''
+          : '<td class="px-3 py-3 text-center"><input type="checkbox" class="tx-select-cb w-4 h-4 rounded border-slate-300 text-cake-600" value="' + tx.id + '" ' + checked + ' onchange="toggleTxSelect(' + tx.id + ', this.checked)" /></td>';
         const noteHtml = tx.note
           ? '<div class="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">📝 ' + esc(tx.note) + '</div>'
           : '';
         const actionCell = ROLE === 'viewer'
           ? ''
-          : '<td class="px-4 py-3 text-right whitespace-nowrap"><button onclick="openEditTx(' + tx.id + ')" class="px-2.5 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700">Sửa</button></td>';
+          : '<td class="px-4 py-3 text-right whitespace-nowrap space-x-1"><button onclick="openResendSingle(' + tx.id + ')" class="px-2 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-medium text-amber-800">Gửi</button><button onclick="openEditTx(' + tx.id + ')" class="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700">Sửa</button></td>';
         return \`
           <tr class="hover:bg-slate-50">
+            \${selectCell}
             <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">\${esc(tx.tx_time_str)}</td>
             <td class="px-4 py-3 text-xs font-medium">\${esc(tx.source_name || tx.source_id)}</td>
             <td class="px-4 py-3 whitespace-nowrap"><span class="inline-block px-2 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span></td>
@@ -1328,6 +1379,77 @@ export function renderAppHtml(initialContext = {}) {
     document.getElementById('doughnut-mode-expense').addEventListener('click', () => { state.doughnutMode = 'expense'; renderCharts(); });
     document.getElementById('doughnut-mode-income').addEventListener('click', () => { state.doughnutMode = 'income'; renderCharts(); });
 
+
+
+    function updateResendButtonLabel() {
+      const btn = document.getElementById('btn-open-resend');
+      const count = state.selectedTxIds.size;
+      btn.textContent = count > 0 ? 'Gửi lại Tele (' + count + ')' : 'Gửi lại Tele';
+    }
+
+    window.toggleTxSelect = (id, checked) => {
+      if (checked) state.selectedTxIds.add(Number(id));
+      else state.selectedTxIds.delete(Number(id));
+      updateResendButtonLabel();
+    };
+
+    document.getElementById('tx-select-all').addEventListener('change', (e) => {
+      const checked = e.target.checked;
+      document.querySelectorAll('.tx-select-cb').forEach(cb => {
+        cb.checked = checked;
+        const id = Number(cb.value);
+        if (checked) state.selectedTxIds.add(id);
+        else state.selectedTxIds.delete(id);
+      });
+      updateResendButtonLabel();
+    });
+
+    function openResendModal(ids) {
+      if (!ids || !ids.length) {
+        toast('Hãy tích chọn ít nhất 1 giao dịch hoặc bấm nút Gửi ở từng dòng.', true);
+        return;
+      }
+      state.resendIds = ids.slice(0, 20);
+      document.getElementById('resend-count-label').textContent = 'Đang chọn ' + state.resendIds.length + ' giao dịch';
+      document.getElementById('tx-resend-modal').classList.remove('hidden');
+    }
+
+    window.openResendSingle = (id) => openResendModal([Number(id)]);
+    document.getElementById('btn-open-resend').addEventListener('click', () => {
+      openResendModal([...state.selectedTxIds]);
+    });
+
+    const closeResendModal = () => document.getElementById('tx-resend-modal').classList.add('hidden');
+    document.getElementById('btn-close-resend-modal').addEventListener('click', closeResendModal);
+    document.getElementById('btn-cancel-resend-modal').addEventListener('click', closeResendModal);
+
+    document.getElementById('resend-target').addEventListener('change', (e) => {
+      const v = e.target.value;
+      const showCustom = v === 'custom' || (v === 'self' && ROLE === 'admin');
+      document.getElementById('resend-custom-wrap').classList.toggle('hidden', !showCustom);
+    });
+
+    document.getElementById('tx-resend-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const target = document.getElementById('resend-target').value;
+      const customChatId = document.getElementById('resend-custom-chat-id').value.trim();
+      try {
+        const res = await api('/api/transactions/resend', {
+          method: 'POST',
+          body: JSON.stringify({
+            tx_ids: state.resendIds,
+            target,
+            target_chat_id: customChatId,
+          }),
+        });
+        closeResendModal();
+        state.selectedTxIds.clear();
+        document.getElementById('tx-select-all').checked = false;
+        document.querySelectorAll('.tx-select-cb').forEach(cb => { cb.checked = false; });
+        updateResendButtonLabel();
+        toast('Đã gửi ' + res.sent_count + ' giao dịch lên Telegram!' + (res.failed_count ? ' (' + res.failed_count + ' lỗi)' : ''));
+      } catch (err) { toast(err.message, true); }
+    });
 
     window.openEditTx = (id) => {
       const tx = state.transactions.find(x => Number(x.id) === Number(id));

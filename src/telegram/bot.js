@@ -242,11 +242,12 @@ export async function sendTransactionAlert(env, chatId, source, tx, groupInfo = 
       : '';
 
   const header = isIncome ? '🟢 <b>GIAO DỊCH THU MỚI</b>' : '🔴 <b>GIAO DỊCH CHI MỚI</b>';
+  const noteLine = tx.note ? `\n📌 <b>Ghi chú:</b> ${escapeHtml(tx.note)}` : '';
   const text = [
     `${header} — <b>${fundName}</b>`,
     `💵 <b>Số tiền:</b> <code>${sign}${escapeHtml(formatVND(Math.abs(rawAmount)))}</code>`,
     `👤 <b>Đối tác:</b> ${counterparty}`,
-    `📝 <b>Nội dung:</b> ${detail}`,
+    `📝 <b>Nội dung:</b> ${detail}${noteLine}`,
     `🕒 <b>Thời gian:</b> ${timeStr}${balanceLine}`,
   ].join('\n');
 

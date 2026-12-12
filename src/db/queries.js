@@ -707,3 +707,11 @@ export async function revokeSession(db, jti) {
     .bind(String(jti))
     .run();
 }
+
+export async function getSourcesByEncodedId(db, encodedId) {
+  const { results } = await db
+    .prepare(`SELECT * FROM cake_sources WHERE encoded_id = ? AND is_active = 1 ORDER BY id ASC`)
+    .bind(String(encodedId))
+    .all();
+  return results || [];
+}

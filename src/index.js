@@ -29,7 +29,7 @@ import {
 } from './db/queries.js';
 import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
-import { handleTelegramWebhook, sendNotifyEvent, TELEGRAM_BOT_COMMANDS, normalizeMenuConfig, registerBotCommands } from './telegram/bot.js';
+import { handleTelegramWebhook, sendNotifyEvent, sendTransactionAlert, TELEGRAM_BOT_COMMANDS, normalizeMenuConfig, registerBotCommands } from './telegram/bot.js';
 import {
   handleGetTransactions,
   handleGetAnalytics,
@@ -823,6 +823,92 @@ export default {
           });
         } catch (err) {
           return json({ error: err?.message || 'Lỗi import giao dịch.' }, 400);
+        }
+      }
+
+
+      if (pathname === '/api/transactions/resend' && request.method === 'POST') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền gửi lại Telegram.' }, 403);
+        try {
+          const body = await request.json();
+          const txIds = Array.isArray(body?.tx_ids)
+            ? [...new Set(body.tx_ids.map((x) => Number(x)).filter((n) => Number.isFinite(n) && n > 0))]
+            : [];
+          if (!txIds.length) return json({ error: 'Vui lòng chọn ít nhất 1 giao dịch để gửi.' }, 400);
+          if (txIds.length > 20) return json({ error: 'Mỗi lần chỉ gửi tối đa 20 giao dịch để tránh giới hạn Telegram.' }, 400);
+
+          const target = ['source', 'self', 'custom'].includes(body?.target) ? body.target : 'source';
+          const customChatId = String(body?.target_chat_id || '').trim();
+          const teleAdmins = await getTelegramAdminUsers(env.DB);
+
+          let sentCount = 0;
+          let failedCount = 0;
+          const errors = [];
+
+          for (const id of txIds) {
+            const tx = await getTransactionById(env.DB, id, isAdmin ? null : auth.chat_id);
+            if (!tx) {
+              failedCount++;
+              errors.push(`#${id}: Không tìm thấy giao dịch`);
+              continue;
+            }
+
+            const src = await getSourceByIdAdmin(env.DB, tx.source_id);
+            let destChatId = null;
+
+            if (target === 'source') {
+              if (src?.chat_id && src.chat_id !== 'admin') {
+                destChatId = src.chat_id;
+              } else if (customChatId && /^-?\d+$/.test(customChatId)) {
+                destChatId = customChatId;
+              } else if (teleAdmins.length > 0) {
+                destChatId = teleAdmins[0];
+              }
+            } else if (target === 'self') {
+              if (!isAdmin && auth.chat_id && auth.chat_id !== 'admin') {
+                destChatId = auth.chat_id;
+              } else if (customChatId && /^-?\d+$/.test(customChatId)) {
+                destChatId = customChatId;
+              } else if (teleAdmins.length > 0) {
+                destChatId = teleAdmins[0];
+              }
+            } else if (target === 'custom') {
+              if (/^-?\d+$/.test(customChatId)) {
+                destChatId = customChatId;
+              }
+            }
+
+            if (!destChatId) {
+              failedCount++;
+              errors.push(`#${id}: Chưa có Telegram Chat ID đích hợp lệ`);
+              continue;
+            }
+
+            try {
+              await sendTransactionAlert(env, destChatId, src || { alias_name: 'Quỹ Cake' }, {
+                txType: tx.tx_type,
+                amount: tx.amount,
+                description: tx.description,
+                detail: tx.detail,
+                note: tx.note,
+                txTimeStr: tx.tx_time_str,
+                txTimestamp: tx.tx_timestamp,
+              });
+              sentCount++;
+            } catch (err) {
+              failedCount++;
+              errors.push(`#${id}: ${err?.message || 'Lỗi gửi Telegram'}`);
+            }
+          }
+
+          return json({
+            ok: sentCount > 0,
+            sent_count: sentCount,
+            failed_count: failedCount,
+            errors: errors.slice(0, 5),
+          }, sentCount > 0 ? 200 : 400);
+        } catch (err) {
+          return json({ error: err?.message || 'Không thể gửi lại giao dịch.' }, 400);
         }
       }
 

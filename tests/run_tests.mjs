@@ -18,7 +18,7 @@ import {
 import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
 import { generateCsvString, escapeCsvCell } from '../src/api/analytics.js';
 import { renderBarChartPng } from '../src/cake/chart-png.js';
-import { shouldNotifyTx, isSourceDueForScan } from '../src/cron/scanner.js';
+import { shouldNotifyTx, isSourceDueForScan, groupSourcesByEncodedId } from '../src/cron/scanner.js';
 import { normalizeMenuConfig, DEFAULT_QUICK_MENU } from '../src/telegram/bot.js';
 
 test('1. extractEncodedId validate URL statement.cake.vn & chống SSRF', () => {
@@ -226,4 +226,21 @@ test('13. normalizeMenuConfig giữ nguyên start/menu, sắp xếp và bật/t�
   assert.equal(cfg.quick_menu[1].id, 'scan');
   assert.equal(cfg.quick_menu[1].enabled, false);
   assert.equal(cfg.quick_menu.length, DEFAULT_QUICK_MENU.length);
+});
+
+test('14. groupSourcesByEncodedId gom nhóm URL trùng và lấy MIN(scan_interval_minutes)', () => {
+  const now = 1_700_000_000;
+  const groups = groupSourcesByEncodedId([
+    { id: 1, encoded_id: 'FUND_A', is_active: 1, scan_interval_minutes: 15, last_scan_at: now - 300 },
+    { id: 2, encoded_id: 'FUND_A', is_active: 1, scan_interval_minutes: 5, last_scan_at: now - 300 },
+    { id: 3, encoded_id: 'FUND_B', is_active: 1, scan_interval_minutes: 30, last_scan_at: now - 300 },
+  ], now);
+
+  assert.equal(groups.length, 2);
+  const gA = groups.find(g => g.encodedId === 'FUND_A');
+  const gB = groups.find(g => g.encodedId === 'FUND_B');
+  assert.equal(gA.subscribers.length, 2);
+  assert.equal(gA.minIntervalMin, 5);
+  assert.equal(gA.isDue, true);
+  assert.equal(gB.isDue, false);
 });
