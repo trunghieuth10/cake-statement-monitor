@@ -19,6 +19,7 @@ import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
 import { generateCsvString, escapeCsvCell } from '../src/api/analytics.js';
 import { renderBarChartPng } from '../src/cake/chart-png.js';
 import { shouldNotifyTx, isSourceDueForScan } from '../src/cron/scanner.js';
+import { normalizeMenuConfig, DEFAULT_QUICK_MENU } from '../src/telegram/bot.js';
 
 test('1. extractEncodedId validate URL statement.cake.vn & chống SSRF', () => {
   const id = 'Mx8jEHJAKgl7aPbMZeluwcvo7Rv0CAwOnn1fGXAVx_5eFzy7ehomrUXOFBQ';
@@ -208,4 +209,21 @@ test('12. Session token có jti duy nhất cho mỗi lần ký', async () => {
   assert.equal(v2.valid, true);
   assert.ok(v1.payload.jti && v2.payload.jti);
   assert.notEqual(v1.payload.jti, v2.payload.jti);
+});
+
+test('13. normalizeMenuConfig giữ nguyên start/menu, sắp xếp và bật/tắt Quick Menu', () => {
+  const cfg = normalizeMenuConfig({
+    disabled_commands: ['start', 'menu', 'scan', 'xuat'],
+    quick_menu: [
+      { id: 'config', enabled: true },
+      { id: 'scan', enabled: false },
+    ],
+  });
+  assert.equal(cfg.disabled_commands.includes('start'), false);
+  assert.equal(cfg.disabled_commands.includes('menu'), false);
+  assert.deepEqual(cfg.disabled_commands, ['scan', 'xuat']);
+  assert.equal(cfg.quick_menu[0].id, 'config');
+  assert.equal(cfg.quick_menu[1].id, 'scan');
+  assert.equal(cfg.quick_menu[1].enabled, false);
+  assert.equal(cfg.quick_menu.length, DEFAULT_QUICK_MENU.length);
 });

@@ -32,6 +32,55 @@ export const TELEGRAM_BOT_COMMANDS = [
   { command: 'resume', description: 'Bật lại quét toàn bộ quỹ' },
 ];
 
+export const DEFAULT_QUICK_MENU = [
+  { id: 'list', label: '⚙️ Cấu hình quỹ (/list)', callback_data: 'cmd:list', enabled: true },
+  { id: 'scan', label: '🔍 Quét ngay', callback_data: 'cmd:scan', enabled: true },
+  { id: 'today', label: '📅 Hôm nay', callback_data: 'cmd:report:today', enabled: true },
+  { id: 'month', label: '📆 Tháng này', callback_data: 'cmd:report:month', enabled: true },
+  { id: 'chart', label: '📊 Biểu đồ PNG', callback_data: 'cmd:bieudo:month', enabled: true },
+  { id: 'csv', label: '📥 Xuất CSV', callback_data: 'cmd:xuat:month', enabled: true },
+  { id: 'status', label: '💳 Trạng thái quỹ', callback_data: 'cmd:status', enabled: true },
+  { id: 'config', label: '🌐 Web Dashboard', callback_data: 'cmd:config', enabled: true },
+];
+
+export function normalizeMenuConfig(raw) {
+  const disabledSet = new Set(
+    Array.isArray(raw?.disabled_commands)
+      ? raw.disabled_commands.map((c) => String(c).toLowerCase()).filter((c) => c !== 'start' && c !== 'menu')
+      : []
+  );
+
+  const byId = new Map(DEFAULT_QUICK_MENU.map((item) => [item.id, item]));
+  const seen = new Set();
+  const quickMenu = [];
+
+  if (Array.isArray(raw?.quick_menu)) {
+    for (const item of raw.quick_menu) {
+      const id = String(item?.id || '');
+      const base = byId.get(id);
+      if (!base || seen.has(id)) continue;
+      seen.add(id);
+      quickMenu.push({
+        id: base.id,
+        label: item.label ? String(item.label).slice(0, 40) : base.label,
+        callback_data: base.callback_data,
+        enabled: item.enabled !== false,
+      });
+    }
+  }
+
+  for (const base of DEFAULT_QUICK_MENU) {
+    if (!seen.has(base.id)) {
+      quickMenu.push({ ...base });
+    }
+  }
+
+  return {
+    disabled_commands: [...disabledSet],
+    quick_menu: quickMenu,
+  };
+}
+
 export function escapeHtml(value) {
   if (value === null || value === undefined) return '';
   return String(value)
@@ -95,12 +144,15 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
-export async function registerBotCommands(env) {
+export async function registerBotCommands(env, menuConfig = null) {
   if (!env?.TELEGRAM_BOT_TOKEN) return;
+  const cfg = normalizeMenuConfig(menuConfig);
+  const disabled = new Set(cfg.disabled_commands);
+  const commands = TELEGRAM_BOT_COMMANDS.filter((c) => !disabled.has(c.command));
   await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/setMyCommands`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
-    body: JSON.stringify({ commands: TELEGRAM_BOT_COMMANDS }),
+    body: JSON.stringify({ commands }),
   });
 }
 
@@ -327,59 +379,73 @@ async function handleListConfig(env, chatId, deps) {
   }
 }
 
-async function handleMenu(env, chatId) {
-  try { await registerBotCommands(env); } catch {}
+async function handleMenu(env, chatId, deps = {}, fromUserId = null) {
+  const menuConfig = typeof deps.getTelegramMenuConfig === 'function'
+    ? await deps.getTelegramMenuConfig(env)
+    : normalizeMenuConfig(null);
+  try { await registerBotCommands(env, menuConfig); } catch {}
+
+  const enabledButtons = menuConfig.quick_menu.filter((item) => item.enabled);
+  const inlineKeyboard = [];
+  for (let i = 0; i < enabledButtons.length; i += 2) {
+    const row = [{ text: enabledButtons[i].label, callback_data: enabledButtons[i].callback_data }];
+    if (enabledButtons[i + 1]) {
+      row.push({ text: enabledButtons[i + 1].label, callback_data: enabledButtons[i + 1].callback_data });
+    }
+    inlineKeyboard.push(row);
+  }
+
+  const idLine = fromUserId ? `\n🆔 Telegram User ID của bạn: <code>${escapeHtml(String(fromUserId))}</code>` : '';
   const text = [
     `👋 <b>Cake Statement Monitor — Bảng điều khiển</b>`,
-    `Bạn có thể cấu hình toàn bộ trực tiếp trên Telegram hoặc mở Web Dashboard.`,
+    `Bạn có thể cấu hình toàn bộ trực tiếp trên Telegram hoặc mở Web Dashboard.${idLine}`,
   ].join('\n');
 
   await sendMessage(env, chatId, text, {
     reply_markup: {
-      inline_keyboard: [
-        [
-          { text: '⚙️ Cấu hình quỹ (/list)', callback_data: 'cmd:list' },
-          { text: '🔍 Quét ngay', callback_data: 'cmd:scan' },
-        ],
-        [
-          { text: '📅 Hôm nay', callback_data: 'cmd:report:today' },
-          { text: '📆 Tháng này', callback_data: 'cmd:report:month' },
-        ],
-        [
-          { text: '📊 Biểu đồ PNG', callback_data: 'cmd:bieudo:month' },
-          { text: '📥 Xuất CSV', callback_data: 'cmd:xuat:month' },
-        ],
-      ],
+      inline_keyboard: inlineKeyboard,
     },
   });
 }
 
-async function handleConfig(request, env, chat, deps = {}) {
+async function handleConfig(request, env, chat, fromUser = null, deps = {}) {
   const chatId = chat.id;
   const chatType = chat.type || 'private';
   const chatTitle = getChatTitle(chat);
   const baseUrl = env.WEB_UI_URL || new URL(request.url).origin;
+  const fromId = fromUser?.id ? String(fromUser.id) : String(chatId);
+  const isTeleAdmin = typeof deps.isTelegramAdmin === 'function'
+    ? await deps.isTelegramAdmin(env, fromId)
+    : false;
 
   const jti = crypto.randomUUID();
   const expiresAt = Math.floor(Date.now() / 1000) + DEFAULT_MAGIC_LINK_TTL;
+  const role = isTeleAdmin ? 'admin' : 'chat';
   if (typeof deps.registerSession === 'function') {
-    await deps.registerSession(env, { jti, role: 'chat', chatId, expiresAt });
+    await deps.registerSession(env, { jti, role, chatId: isTeleAdmin ? fromId : String(chatId), expiresAt });
   }
 
   const magicLink = await createMagicLink(
     baseUrl,
-    { role: 'chat', chat_id: chatId, chat_type: chatType, chat_title: chatTitle, jti },
+    {
+      role,
+      chat_id: isTeleAdmin ? 'admin' : String(chatId),
+      chat_type: isTeleAdmin ? 'admin' : chatType,
+      chat_title: isTeleAdmin ? `${chatTitle} (Tele Admin)` : chatTitle,
+      jti,
+    },
     env.AUTH_SECRET,
     DEFAULT_MAGIC_LINK_TTL
   );
 
-  const isGroup = chatType === 'group' || chatType === 'supergroup';
+  const isGroup = !isTeleAdmin && (chatType === 'group' || chatType === 'supergroup');
   const groupNotice = isGroup
     ? '\n\n⚠️ <i>Lưu ý: Link này dùng chung để cấu hình và xem báo cáo cho cả nhóm.</i>'
     : '';
+  const adminBadge = isTeleAdmin ? '\n👑 <b>Quyền Quản trị viên (Admin)</b>' : '';
 
   const text = [
-    `⚙️ <b>Giao diện Web Dashboard &amp; Cấu hình</b>`,
+    `⚙️ <b>Giao diện Web Dashboard &amp; Cấu hình</b>${adminBadge}`,
     `🔗 <a href="${escapeHtml(magicLink)}">Mở trang quản lý quỹ</a> (tự hết hạn sau 5 phút không dùng hoặc khi đăng xuất)`,
     `💡 Hoặc gõ /list để cấu hình trực tiếp ngay trên Telegram.${groupNotice}`,
   ].join('\n');
@@ -624,9 +690,12 @@ async function handlePauseResume(env, chatId, paused, deps) {
 export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
   if (request.method !== 'POST') return new Response('Method Not Allowed', { status: 405 });
 
-  if (env.TELEGRAM_WEBHOOK_SECRET) {
+  const expectedSecret = typeof deps.getWebhookSecret === 'function'
+    ? await deps.getWebhookSecret(env)
+    : env.TELEGRAM_WEBHOOK_SECRET;
+  if (expectedSecret) {
     const incomingSecret = request.headers.get('X-Telegram-Bot-Api-Secret-Token') || '';
-    if (!timingSafeEqual(incomingSecret, env.TELEGRAM_WEBHOOK_SECRET)) {
+    if (!timingSafeEqual(incomingSecret, expectedSecret)) {
       return new Response('Unauthorized', { status: 401 });
     }
   }
@@ -656,6 +725,7 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
       if (data === 'cmd:list') await handleListConfig(env, chatId, deps);
       else if (data === 'cmd:status') await handleStatus(env, chatId, deps);
       else if (data === 'cmd:scan') await handleScan(env, chatId, deps);
+      else if (data === 'cmd:config') await handleConfig(request, env, cq.message.chat, cq.from, deps);
       else if (data.startsWith('cmd:report:')) await handlePeriodReport(env, chatId, data.split(':')[2], deps);
       else if (data.startsWith('cmd:bieudo:')) await handleChartCommand(env, chatId, data.split(':')[2], deps);
       else if (data.startsWith('cmd:xuat:')) await handleExportCommand(env, chatId, data.split(':')[2], deps);
@@ -719,17 +789,25 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
 
     const chatId = message.chat.id;
     try {
+      const menuCfg = typeof deps.getTelegramMenuConfig === 'function'
+        ? await deps.getTelegramMenuConfig(env)
+        : normalizeMenuConfig(null);
+      if (menuCfg.disabled_commands.includes(parsed.command)) {
+        await sendMessage(env, chatId, '⛔ Lệnh này hiện đang tạm tắt bởi Quản trị viên.');
+        return;
+      }
+
       switch (parsed.command) {
         case 'start':
         case 'menu':
-          await handleMenu(env, chatId);
+          await handleMenu(env, chatId, deps, message.from?.id);
           break;
         case 'list':
         case 'sources':
           await handleListConfig(env, chatId, deps);
           break;
         case 'config':
-          await handleConfig(request, env, message.chat, deps);
+          await handleConfig(request, env, message.chat, message.from, deps);
           break;
         case 'add':
           await handleAdd(env, message, parsed.args, deps);

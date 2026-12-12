@@ -29,7 +29,7 @@ import {
 } from './db/queries.js';
 import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
-import { handleTelegramWebhook, sendNotifyEvent } from './telegram/bot.js';
+import { handleTelegramWebhook, sendNotifyEvent, TELEGRAM_BOT_COMMANDS, normalizeMenuConfig, registerBotCommands } from './telegram/bot.js';
 import {
   handleGetTransactions,
   handleGetAnalytics,
@@ -168,8 +168,116 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
   return source;
 }
 
+
+function normalizeDomain(input) {
+  let raw = String(input || '').trim().toLowerCase();
+  if (!raw) return '';
+  raw = raw.replace(/^https?:\/\//, '').split('/')[0].trim();
+  return raw;
+}
+
+function generateWebhookSecret(length = 48) {
+  const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
+  const bytes = new Uint8Array(length);
+  crypto.getRandomValues(bytes);
+  let out = '';
+  for (let i = 0; i < length; i++) {
+    out += chars[bytes[i] % chars.length];
+  }
+  return out;
+}
+
+async function getOrInitWebhookSecret(env) {
+  let secret = await getSetting(env.DB, 'telegram_webhook_secret');
+  if (!secret) {
+    secret = (env.TELEGRAM_WEBHOOK_SECRET && String(env.TELEGRAM_WEBHOOK_SECRET).trim()) || generateWebhookSecret(48);
+    await setSetting(env.DB, 'telegram_webhook_secret', secret);
+  }
+  return secret;
+}
+
+async function syncTelegramWebhook(env, origin, secretToken) {
+  if (!env?.TELEGRAM_BOT_TOKEN) return { ok: false, error: 'Thiếu TELEGRAM_BOT_TOKEN' };
+  const webhookUrl = `${origin}/api/telegram/webhook`;
+  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/setWebhook`, {
+    method: 'POST',
+    headers: { 'Content-Type': 'application/json' },
+    body: JSON.stringify({
+      url: webhookUrl,
+      secret_token: secretToken,
+      allowed_updates: ['message', 'callback_query'],
+    }),
+  });
+  const data = await res.json().catch(() => ({}));
+  if (res.ok && data.ok) {
+    await setSetting(env.DB, 'telegram_webhook_synced', '1');
+    return { ok: true };
+  }
+  return { ok: false, error: data.description || `HTTP ${res.status}` };
+}
+
+async function getTelegramAdminUsers(db) {
+  const raw = await getSetting(db, 'telegram_admin_users');
+  if (!raw) return [];
+  try {
+    const arr = JSON.parse(raw);
+    return Array.isArray(arr) ? arr.map((x) => String(x).trim()).filter(Boolean) : [];
+  } catch {
+    return [];
+  }
+}
+
+async function getTelegramMenuConfig(db) {
+  const raw = await getSetting(db, 'telegram_menu_config');
+  if (!raw) return normalizeMenuConfig(null);
+  try {
+    return normalizeMenuConfig(JSON.parse(raw));
+  } catch {
+    return normalizeMenuConfig(null);
+  }
+}
+
+function computeShareTtlSeconds(body) {
+  if (body?.ttl_value !== undefined && body?.ttl_unit) {
+    const val = Math.max(1, Number(body.ttl_value) || 1);
+    const unitMap = {
+      minute: 60,
+      hour: 3600,
+      day: 86400,
+      week: 7 * 86400,
+      month: 30 * 86400,
+      year: 365 * 86400,
+    };
+    const mult = unitMap[String(body.ttl_unit).toLowerCase()] || 86400;
+    const labelMap = {
+      minute: 'phút',
+      hour: 'giờ',
+      day: 'ngày',
+      week: 'tuần',
+      month: 'tháng',
+      year: 'năm',
+    };
+    const secs = Math.min(5 * 365 * 86400, Math.max(60, Math.trunc(val * mult)));
+    return { ttlSeconds: secs, expiresLabel: `${Math.trunc(val)} ${labelMap[body.ttl_unit] || 'ngày'}` };
+  }
+  const days = Math.min(365, Math.max(1, Math.trunc(Number(body?.ttl_days || 7))));
+  return { ttlSeconds: days * 86400, expiresLabel: `${days} ngày` };
+}
+
 const botDeps = {
   registerSession: (env, session) => createSession(env.DB, session),
+  isTelegramAdmin: async (env, userId) => {
+    const admins = await getTelegramAdminUsers(env.DB);
+    return admins.includes(String(userId));
+  },
+  getTelegramMenuConfig: (env) => getTelegramMenuConfig(env.DB),
+  getWebhookSecret: async (env) => {
+    const synced = await getSetting(env.DB, 'telegram_webhook_synced');
+    if (synced === '1' || env.TELEGRAM_WEBHOOK_SECRET) {
+      return await getOrInitWebhookSecret(env);
+    }
+    return null;
+  },
   addSource: (env, chatId, url, meta) =>
     addAndSyncSource(env, chatId, url, { ...meta, sendInitialSummary: true }),
   getSourcesStatus: (env, chatId) => getSourcesByChat(env.DB, chatId),
@@ -211,6 +319,20 @@ export default {
     const url = new URL(request.url);
     const { pathname } = url;
 
+    if (env?.DB) {
+      const allowedDomain = normalizeDomain(await getSetting(env.DB, 'allowed_domain'));
+      if (allowedDomain) {
+        const reqHost = url.host.toLowerCase();
+        const reqHostname = url.hostname.toLowerCase();
+        if (reqHost !== allowedDomain && reqHostname !== allowedDomain) {
+          return new Response('Truy cập bị từ chối: Tên miền không được phép.', {
+            status: 403,
+            headers: { 'Content-Type': 'text/plain; charset=utf-8', ...SECURITY_HEADERS },
+          });
+        }
+      }
+    }
+
     if (pathname === '/api/telegram/webhook') {
       return handleTelegramWebhook(request, env, ctx, botDeps);
     }
@@ -230,6 +352,14 @@ export default {
           };
         } else {
           initialContext = { error: verified.error === 'Liên kết chia sẻ đã bị thu hồi.' ? verified.error : 'Liên kết đăng nhập đã hết hạn hoặc không hợp lệ.' };
+        }
+      }
+
+      if (env?.DB && env?.TELEGRAM_BOT_TOKEN) {
+        const synced = await getSetting(env.DB, 'telegram_webhook_synced');
+        if (synced !== '1') {
+          const whSecret = await getOrInitWebhookSecret(env);
+          ctx.waitUntil(syncTelegramWebhook(env, url.origin, whSecret).catch(() => {}));
         }
       }
 
@@ -356,7 +486,7 @@ export default {
         try {
           const body = await request.json();
           const rawSource = body?.source_id ? String(body.source_id).trim() : 'all';
-          const ttlDays = Math.min(365, Math.max(1, Math.trunc(Number(body?.ttl_days || 7))));
+          const { ttlSeconds, expiresLabel } = computeShareTtlSeconds(body);
           let targetTitle = 'Public Dashboard (Chỉ xem)';
 
           if (rawSource !== 'all') {
@@ -382,10 +512,10 @@ export default {
               sv,
             },
             env.AUTH_SECRET,
-            ttlDays * 86400
+            ttlSeconds
           );
           const shareUrl = `${url.origin}/?token=${encodeURIComponent(token)}`;
-          return json({ ok: true, share_url: shareUrl, expires_in_days: ttlDays });
+          return json({ ok: true, share_url: shareUrl, ttl_seconds: ttlSeconds, expires_label: expiresLabel });
         } catch {
           return json({ error: 'Không thể tạo liên kết chia sẻ.' }, 400);
         }
@@ -395,6 +525,80 @@ export default {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền thu hồi liên kết chia sẻ.' }, 403);
         const shareVersion = await bumpShareVersion(env.DB);
         return json({ ok: true, share_version: shareVersion });
+      }
+
+      if (pathname === '/api/admin/settings' && request.method === 'GET') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xem cài đặt hệ thống.' }, 403);
+        const webhookSecret = await getOrInitWebhookSecret(env);
+        let webhookSynced = (await getSetting(env.DB, 'telegram_webhook_synced')) === '1';
+        if (!webhookSynced && env.TELEGRAM_BOT_TOKEN) {
+          const syncRes = await syncTelegramWebhook(env, url.origin, webhookSecret);
+          webhookSynced = syncRes.ok;
+        }
+        const allowedDomain = (await getSetting(env.DB, 'allowed_domain')) || '';
+        const telegramAdminUsers = await getTelegramAdminUsers(env.DB);
+        const telegramMenuConfig = await getTelegramMenuConfig(env.DB);
+        return json({
+          allowed_domain: allowedDomain,
+          webhook_secret: webhookSecret,
+          webhook_synced: webhookSynced,
+          telegram_admin_users: telegramAdminUsers,
+          telegram_menu_config: telegramMenuConfig,
+          available_commands: TELEGRAM_BOT_COMMANDS,
+        });
+      }
+
+      if (pathname === '/api/admin/domain' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình tên miền.' }, 403);
+        try {
+          const body = await request.json();
+          const domain = normalizeDomain(body?.allowed_domain);
+          await setSetting(env.DB, 'allowed_domain', domain);
+          return json({ ok: true, allowed_domain: domain });
+        } catch {
+          return json({ error: 'Tên miền không hợp lệ.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/admin/webhook-secret/rotate' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền rotate secret.' }, 403);
+        const newSecret = generateWebhookSecret(48);
+        await setSetting(env.DB, 'telegram_webhook_secret', newSecret);
+        const syncRes = await syncTelegramWebhook(env, url.origin, newSecret);
+        return json({
+          ok: true,
+          webhook_secret: newSecret,
+          webhook_synced: syncRes.ok,
+          sync_error: syncRes.error || null,
+        });
+      }
+
+      if (pathname === '/api/admin/telegram-admins' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình Telegram Admin.' }, 403);
+        try {
+          const body = await request.json();
+          const rawList = Array.isArray(body?.user_ids)
+            ? body.user_ids
+            : String(body?.user_ids || '').split(/[\s,;]+/);
+          const cleaned = [...new Set(rawList.map((x) => String(x).trim()).filter((x) => /^\d+$/.test(x)))];
+          await setSetting(env.DB, 'telegram_admin_users', JSON.stringify(cleaned));
+          return json({ ok: true, telegram_admin_users: cleaned });
+        } catch {
+          return json({ error: 'Danh sách Telegram User ID không hợp lệ.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/admin/telegram-menu' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình Menu Telegram.' }, 403);
+        try {
+          const body = await request.json();
+          const normalized = normalizeMenuConfig(body);
+          await setSetting(env.DB, 'telegram_menu_config', JSON.stringify(normalized));
+          await registerBotCommands(env, normalized).catch(() => {});
+          return json({ ok: true, telegram_menu_config: normalized });
+        } catch {
+          return json({ error: 'Cấu hình Menu Telegram không hợp lệ.' }, 400);
+        }
       }
 
       if (pathname === '/api/sources' && request.method === 'GET') {
