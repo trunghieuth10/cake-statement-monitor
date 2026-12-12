@@ -57,6 +57,9 @@ export async function signMagicToken(payload, secret, ttlSeconds = 86400) {
   if (payload.sv !== undefined && payload.sv !== null) {
     normalizedPayload.sv = Number(payload.sv);
   }
+  if (payload.auth_method) {
+    normalizedPayload.auth_method = String(payload.auth_method);
+  }
 
   const payloadBytes = textEncoder.encode(JSON.stringify(normalizedPayload));
   const encodedPayload = bytesToBase64Url(payloadBytes);

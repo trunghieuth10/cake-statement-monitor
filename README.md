@@ -41,25 +41,17 @@ npm run db:migrate:local
 npm run db:migrate:remote
 ```
 
-### 3. Cấu hình Secrets
+### 3. Cấu hình Secret
 ```bash
-npx wrangler secret put TELEGRAM_BOT_TOKEN
 npx wrangler secret put AUTH_SECRET
 ```
-*(Khuyến nghị tạo `AUTH_SECRET` bằng `openssl rand -hex 32`.)*
+*(Khuyến nghị tạo `AUTH_SECRET` bằng `openssl rand -hex 32`. `TELEGRAM_BOT_TOKEN` được cấu hình trực tiếp trên giao diện Web Admin -> tab **Cài đặt**, không cần khai báo ở biến môi trường.)*
 
-### 4. Deploy & Đăng ký Webhook Telegram
+### 4. Deploy & Cấu hình Telegram Bot trên Web Admin
 ```bash
 npm run deploy
 ```
-Đăng ký Webhook (thay `<...>` bằng giá trị thật):
-```bash
-curl -X POST "https://api.telegram.org/bot<TELEGRAM_BOT_TOKEN>/setWebhook" \
-  -H "Content-Type: application/json" \
-  -d '{
-    "url": "https://<WORKER_DOMAIN>/api/telegram/webhook"
-  }'
-```
+Sau khi deploy, mở Web Dashboard bằng mật khẩu Admin lần đầu, vào tab **Cài đặt -> Cấu hình Telegram Bot API**, nhập Bot Token từ `@BotFather` và bấm Lưu. Hệ thống sẽ tự kiểm tra token, cập nhật Allowed Domain, rotate Webhook Secret và tự động đồng bộ `setWebhook` + `setMyCommands` lên Telegram.
 
 ## Lệnh Telegram Bot
 - `/start` / `/menu` — Hướng dẫn & đồng bộ menu lệnh bot

@@ -338,8 +338,9 @@ export function renderAppHtml(initialContext = {}) {
           <!-- Đổi mật khẩu Admin -->
           <div id="admin-password-card" class="bg-white border border-slate-200 rounded-2xl p-6">
             <h2 class="text-base font-bold text-slate-900 mb-4">Đổi mật khẩu Admin</h2>
+            <p id="pw-tele-admin-hint" class="hidden text-xs text-emerald-700 bg-emerald-50 border border-emerald-200 rounded-xl px-3 py-2 mb-3">Đang đăng nhập bằng Telegram Admin (<code>/config</code>) — có thể đặt mật khẩu mới mà không cần mật khẩu cũ.</p>
             <form id="change-password-form" class="space-y-3">
-              <div>
+              <div id="pw-current-wrap">
                 <label class="block text-xs font-semibold text-slate-700 mb-1">Mật khẩu hiện tại</label>
                 <input id="pw-current" type="password" required autocomplete="current-password" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm" />
               </div>
@@ -389,6 +390,26 @@ export function renderAppHtml(initialContext = {}) {
         </div>
 
         <div class="lg:col-span-7 space-y-6">
+          <!-- Cấu hình Telegram Bot API -->
+          <div class="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+            <div class="flex items-start justify-between gap-3">
+              <div>
+                <h2 class="text-base font-bold text-slate-900">Cấu hình Telegram Bot API</h2>
+                <p class="text-xs text-slate-500 mt-1">Nhập Bot Token từ <code>@BotFather</code> (lưu trong D1, không dùng biến môi trường). Khi lưu sẽ tự động rotate Webhook Secret, cập nhật Allowed Domain và đồng bộ webhook + menu lên Telegram.</p>
+              </div>
+              <span id="tele-bot-status-badge" class="px-2.5 py-1 rounded-full text-xs font-semibold bg-slate-100 text-slate-600 whitespace-nowrap">Chưa cấu hình</span>
+            </div>
+            <form id="tele-bot-form" class="space-y-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Telegram Bot Token</label>
+                <input id="setting-tele-bot-token" type="password" required autocomplete="off" placeholder="123456789:ABCdefGHIjklMNOpqrSTUvwxYZ" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-mono" />
+              </div>
+              <button type="submit" id="btn-save-tele-bot" class="w-full py-2.5 px-4 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold transition">
+                Lưu API, Rotate Secret &amp; Đồng bộ Telegram
+              </button>
+            </form>
+          </div>
+
           <!-- Telegram Webhook Secret & Cloudflare WAF Rule -->
           <div class="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
             <div class="flex items-start justify-between gap-3">
@@ -652,6 +673,7 @@ export function renderAppHtml(initialContext = {}) {
     const urlParams = new URLSearchParams(window.location.search);
     let TOKEN = urlParams.get('token') || INITIAL_CONTEXT.token || sessionStorage.getItem('cake_token') || '';
     let ROLE = INITIAL_CONTEXT.role || sessionStorage.getItem('cake_role') || 'chat';
+    let AUTH_METHOD = INITIAL_CONTEXT.authMethod || sessionStorage.getItem('cake_auth_method') || '';
     let CHAT_TITLE = INITIAL_CONTEXT.chatTitle || sessionStorage.getItem('cake_title') || 'Telegram User';
     let CHAT_TYPE = INITIAL_CONTEXT.chatType || sessionStorage.getItem('cake_chat_type') || 'private';
     let LOCKED_SOURCE_ID = INITIAL_CONTEXT.lockedSourceId || sessionStorage.getItem('cake_locked_source') || 'all';
@@ -659,6 +681,7 @@ export function renderAppHtml(initialContext = {}) {
     if (urlParams.get('token') && INITIAL_CONTEXT.token) {
       sessionStorage.setItem('cake_token', TOKEN);
       sessionStorage.setItem('cake_role', ROLE);
+      sessionStorage.setItem('cake_auth_method', AUTH_METHOD);
       sessionStorage.setItem('cake_title', CHAT_TITLE);
       sessionStorage.setItem('cake_chat_type', CHAT_TYPE);
       sessionStorage.setItem('cake_locked_source', LOCKED_SOURCE_ID);
@@ -775,6 +798,10 @@ export function renderAppHtml(initialContext = {}) {
         document.getElementById('th-tx-actions').classList.remove('hidden');
         document.getElementById('fund-chat-id-wrap').classList.remove('hidden');
         document.getElementById('btn-revoke-share').classList.remove('hidden');
+        const isTeleAdminAuth = AUTH_METHOD === 'tele_admin';
+        document.getElementById('pw-current-wrap').classList.toggle('hidden', isTeleAdminAuth);
+        document.getElementById('pw-current').required = !isTeleAdminAuth;
+        document.getElementById('pw-tele-admin-hint').classList.toggle('hidden', !isTeleAdminAuth);
         loadAdminSettings().catch(() => {});
       } else {
         badge.textContent = CHAT_TYPE === 'private' ? 'Cá nhân' : 'Nhóm';
@@ -819,9 +846,11 @@ export function renderAppHtml(initialContext = {}) {
       if (idleTimer) clearTimeout(idleTimer);
       TOKEN = '';
       ROLE = 'chat';
+      AUTH_METHOD = '';
       LOCKED_SOURCE_ID = 'all';
       sessionStorage.removeItem('cake_token');
       sessionStorage.removeItem('cake_role');
+      sessionStorage.removeItem('cake_auth_method');
       sessionStorage.removeItem('cake_title');
       sessionStorage.removeItem('cake_chat_type');
       sessionStorage.removeItem('cake_locked_source');
@@ -1150,10 +1179,12 @@ export function renderAppHtml(initialContext = {}) {
         if (!res.ok) throw new Error(data.error || 'Đăng nhập thất bại');
         TOKEN = data.token;
         ROLE = data.role || 'admin';
+        AUTH_METHOD = data.auth_method || 'password';
         CHAT_TITLE = data.chat_title || 'Quản trị viên (Admin)';
         CHAT_TYPE = data.chat_type || 'admin';
         sessionStorage.setItem('cake_token', TOKEN);
         sessionStorage.setItem('cake_role', ROLE);
+        sessionStorage.setItem('cake_auth_method', AUTH_METHOD);
         sessionStorage.setItem('cake_title', CHAT_TITLE);
         sessionStorage.setItem('cake_chat_type', CHAT_TYPE);
         document.getElementById('login-password').value = '';
@@ -1219,9 +1250,12 @@ export function renderAppHtml(initialContext = {}) {
         return;
       }
       try {
+        const payload = AUTH_METHOD === 'tele_admin'
+          ? { new_password: newPassword }
+          : { current_password: currentPassword, new_password: newPassword };
         await api('/api/auth/change-password', {
           method: 'POST',
-          body: JSON.stringify({ current_password: currentPassword, new_password: newPassword }),
+          body: JSON.stringify(payload),
         });
         document.getElementById('change-password-form').reset();
         toast('Đã đổi mật khẩu Admin thành công!');
@@ -1648,15 +1682,60 @@ export function renderAppHtml(initialContext = {}) {
       cfg.disabled_commands = [...set];
     };
 
+    function updateTeleBotBadge(configured, username, masked) {
+      const badge = document.getElementById('tele-bot-status-badge');
+      const input = document.getElementById('setting-tele-bot-token');
+      if (configured) {
+        badge.textContent = username ? ('Đã cấu hình (@' + username + ')') : 'Đã cấu hình';
+        badge.className = 'px-2.5 py-1 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200 whitespace-nowrap';
+        if (masked) input.placeholder = 'Đang dùng: ' + masked + ' (nhập token mới để thay đổi)';
+      } else {
+        badge.textContent = 'Chưa cấu hình';
+        badge.className = 'px-2.5 py-1 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200 whitespace-nowrap';
+        input.placeholder = '123456789:ABCdefGHIjklMNOpqrSTUvwxYZ';
+      }
+    }
+
     async function loadAdminSettings() {
       const data = await api('/api/admin/settings');
       state.adminSettings = data;
       const domainInput = document.getElementById('setting-allowed-domain');
       domainInput.value = data.allowed_domain || window.location.host;
       document.getElementById('setting-tele-admins').value = (data.telegram_admin_users || []).join(', ');
+      updateTeleBotBadge(data.telegram_bot_token_configured, data.telegram_bot_username, data.telegram_bot_token_masked);
       updateWebhookDisplay(data.webhook_secret, data.webhook_synced);
       renderTeleMenuEditor();
     }
+
+    document.getElementById('tele-bot-form').addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('btn-save-tele-bot');
+      const tokenVal = document.getElementById('setting-tele-bot-token').value.trim();
+      if (!tokenVal) { toast('Vui lòng nhập Telegram Bot Token.', true); return; }
+      btn.disabled = true;
+      btn.textContent = 'Đang kiểm tra & đồng bộ...';
+      try {
+        const domainVal = document.getElementById('setting-allowed-domain').value.trim() || window.location.host;
+        const res = await api('/api/admin/telegram-bot', {
+          method: 'POST',
+          body: JSON.stringify({ bot_token: tokenVal, allowed_domain: domainVal }),
+        });
+        document.getElementById('setting-tele-bot-token').value = '';
+        document.getElementById('setting-allowed-domain').value = res.allowed_domain || domainVal;
+        updateTeleBotBadge(true, res.bot_username, res.telegram_bot_token_masked);
+        updateWebhookDisplay(res.webhook_secret, res.webhook_synced);
+        if (res.webhook_synced) {
+          toast('Đã lưu Bot @' + (res.bot_username || 'Telegram') + ', rotate secret, cập nhật domain & đồng bộ Telegram!');
+        } else {
+          toast('Đã lưu Bot & rotate secret nhưng đồng bộ webhook lỗi: ' + (res.sync_error || 'Không rõ'), true);
+        }
+      } catch (err) {
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Lưu API, Rotate Secret & Đồng bộ Telegram';
+      }
+    });
 
     document.getElementById('domain-form').addEventListener('submit', async (e) => {
       e.preventDefault();

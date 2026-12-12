@@ -19,7 +19,7 @@ import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
 import { generateCsvString, escapeCsvCell } from '../src/api/analytics.js';
 import { renderBarChartPng } from '../src/cake/chart-png.js';
 import { shouldNotifyTx, isSourceDueForScan, groupSourcesByEncodedId } from '../src/cron/scanner.js';
-import { normalizeMenuConfig, DEFAULT_QUICK_MENU } from '../src/telegram/bot.js';
+import { normalizeMenuConfig, DEFAULT_QUICK_MENU, getTelegramBotToken } from '../src/telegram/bot.js';
 
 test('1. extractEncodedId validate URL statement.cake.vn & chống SSRF', () => {
   const id = 'Mx8jEHJAKgl7aPbMZeluwcvo7Rv0CAwOnn1fGXAVx_5eFzy7ehomrUXOFBQ';
@@ -243,4 +243,29 @@ test('14. groupSourcesByEncodedId gom nhóm URL trùng và lấy MIN(scan_interv
   assert.equal(gA.minIntervalMin, 5);
   assert.equal(gA.isDue, true);
   assert.equal(gB.isDue, false);
+});
+
+test('15. signMagicToken giữ nguyên auth_method tele_admin cho phiên /config của Tele Admin', async () => {
+  const secret = 'test-secret-key-2026';
+  const tok = await signMagicToken({ chat_id: 'admin', role: 'admin', auth_method: 'tele_admin' }, secret, 86400);
+  const v = await verifyMagicToken(tok, secret);
+  assert.equal(v.valid, true);
+  assert.equal(v.payload.role, 'admin');
+  assert.equal(v.payload.auth_method, 'tele_admin');
+});
+
+test('16. getTelegramBotToken chỉ đọc từ D1 system_settings, không phụ thuộc env var', async () => {
+  const mockDb = {
+    prepare() {
+      return {
+        bind() {
+          return {
+            async first() { return { value: '999888:DB_TOKEN_ABC' }; },
+          };
+        },
+      };
+    },
+  };
+  assert.equal(await getTelegramBotToken({ DB: mockDb, TELEGRAM_BOT_TOKEN: '111:ENV_TOKEN' }), '999888:DB_TOKEN_ABC');
+  assert.equal(await getTelegramBotToken({ TELEGRAM_BOT_TOKEN: '111:ENV_TOKEN' }), '');
 });

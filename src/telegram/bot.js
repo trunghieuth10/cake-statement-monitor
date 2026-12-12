@@ -3,6 +3,7 @@
 import { createMagicLink } from './auth.js';
 import { renderBarChartPng } from '../cake/chart-png.js';
 import { generateCsvString } from '../api/analytics.js';
+import { getSetting } from '../db/queries.js';
 
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const VN_TIMEZONE = 'Asia/Ho_Chi_Minh';
@@ -144,12 +145,21 @@ function timingSafeEqual(a, b) {
   return diff === 0;
 }
 
+export async function getTelegramBotToken(env) {
+  if (env?.DB) {
+    const dbToken = await getSetting(env.DB, 'telegram_bot_token');
+    if (dbToken && String(dbToken).trim()) return String(dbToken).trim();
+  }
+  return '';
+}
+
 export async function registerBotCommands(env, menuConfig = null) {
-  if (!env?.TELEGRAM_BOT_TOKEN) return;
+  const botToken = await getTelegramBotToken(env);
+  if (!botToken) return;
   const cfg = normalizeMenuConfig(menuConfig);
   const disabled = new Set(cfg.disabled_commands);
   const commands = TELEGRAM_BOT_COMMANDS.filter((c) => !disabled.has(c.command));
-  await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/setMyCommands`, {
+  await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/setMyCommands`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({ commands }),
@@ -157,7 +167,8 @@ export async function registerBotCommands(env, menuConfig = null) {
 }
 
 export async function sendMessage(env, chatId, text, options = {}) {
-  if (!env?.TELEGRAM_BOT_TOKEN) throw new Error('Missing TELEGRAM_BOT_TOKEN');
+  const botToken = await getTelegramBotToken(env);
+  if (!botToken) throw new Error('Chưa cấu hình Telegram Bot Token trong phần Cài đặt Web Admin.');
   const payload = {
     chat_id: chatId,
     text,
@@ -165,7 +176,7 @@ export async function sendMessage(env, chatId, text, options = {}) {
     disable_web_page_preview: true,
     ...options,
   };
-  const res = await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendMessage`, {
+  const res = await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/sendMessage`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify(payload),
@@ -176,8 +187,9 @@ export async function sendMessage(env, chatId, text, options = {}) {
 }
 
 async function editMessageText(env, chatId, messageId, text, options = {}) {
-  if (!env?.TELEGRAM_BOT_TOKEN) return;
-  await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/editMessageText`, {
+  const botToken = await getTelegramBotToken(env);
+  if (!botToken) return;
+  await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/editMessageText`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -192,6 +204,8 @@ async function editMessageText(env, chatId, messageId, text, options = {}) {
 }
 
 export async function sendTelegramPhoto(env, chatId, pngBytes, caption = '') {
+  const botToken = await getTelegramBotToken(env);
+  if (!botToken) throw new Error('Chưa cấu hình Telegram Bot Token trong phần Cài đặt Web Admin.');
   const form = new FormData();
   form.append('chat_id', String(chatId));
   form.append('photo', new Blob([pngBytes], { type: 'image/png' }), 'chart.png');
@@ -199,7 +213,7 @@ export async function sendTelegramPhoto(env, chatId, pngBytes, caption = '') {
     form.append('caption', caption);
     form.append('parse_mode', 'HTML');
   }
-  const res = await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendPhoto`, {
+  const res = await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/sendPhoto`, {
     method: 'POST',
     body: form,
   });
@@ -209,6 +223,8 @@ export async function sendTelegramPhoto(env, chatId, pngBytes, caption = '') {
 }
 
 export async function sendTelegramDocument(env, chatId, content, filename, caption = '') {
+  const botToken = await getTelegramBotToken(env);
+  if (!botToken) throw new Error('Chưa cấu hình Telegram Bot Token trong phần Cài đặt Web Admin.');
   const form = new FormData();
   form.append('chat_id', String(chatId));
   form.append('document', new Blob([content], { type: 'text/csv;charset=utf-8' }), filename);
@@ -216,7 +232,7 @@ export async function sendTelegramDocument(env, chatId, content, filename, capti
     form.append('caption', caption);
     form.append('parse_mode', 'HTML');
   }
-  const res = await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/sendDocument`, {
+  const res = await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/sendDocument`, {
     method: 'POST',
     body: form,
   });
@@ -434,6 +450,7 @@ async function handleConfig(request, env, chat, fromUser = null, deps = {}) {
       chat_id: isTeleAdmin ? 'admin' : String(chatId),
       chat_type: isTeleAdmin ? 'admin' : chatType,
       chat_title: isTeleAdmin ? `${chatTitle} (Tele Admin)` : chatTitle,
+      auth_method: isTeleAdmin ? 'tele_admin' : 'chat',
       jti,
     },
     env.AUTH_SECRET,
@@ -716,8 +733,9 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
       const chatId = cq.message?.chat?.id;
       const messageId = cq.message?.message_id;
       const data = cq.data || '';
-      if (env.TELEGRAM_BOT_TOKEN) {
-        await fetch(`${TELEGRAM_API_BASE}/bot${env.TELEGRAM_BOT_TOKEN}/answerCallbackQuery`, {
+      const botToken = await getTelegramBotToken(env);
+      if (botToken) {
+        await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/answerCallbackQuery`, {
           method: 'POST',
           headers: { 'Content-Type': 'application/json' },
           body: JSON.stringify({ callback_query_id: cq.id }),

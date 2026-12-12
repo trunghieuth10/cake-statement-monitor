@@ -29,7 +29,7 @@ import {
 } from './db/queries.js';
 import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
-import { handleTelegramWebhook, sendNotifyEvent, sendTransactionAlert, TELEGRAM_BOT_COMMANDS, normalizeMenuConfig, registerBotCommands } from './telegram/bot.js';
+import { handleTelegramWebhook, sendNotifyEvent, sendTransactionAlert, TELEGRAM_BOT_COMMANDS, normalizeMenuConfig, registerBotCommands, getTelegramBotToken } from './telegram/bot.js';
 import {
   handleGetTransactions,
   handleGetAnalytics,
@@ -196,10 +196,18 @@ async function getOrInitWebhookSecret(env) {
   return secret;
 }
 
+function maskBotToken(token) {
+  const s = String(token || '').trim();
+  if (!s) return '';
+  if (s.length <= 12) return '••••••••';
+  return `${s.slice(0, 8)}••••••${s.slice(-6)}`;
+}
+
 async function syncTelegramWebhook(env, origin, secretToken) {
-  if (!env?.TELEGRAM_BOT_TOKEN) return { ok: false, error: 'Thiếu TELEGRAM_BOT_TOKEN' };
+  const botToken = await getTelegramBotToken(env);
+  if (!botToken) return { ok: false, error: 'Chưa cấu hình Telegram Bot Token trong Cài đặt.' };
   const webhookUrl = `${origin}/api/telegram/webhook`;
-  const res = await fetch(`https://api.telegram.org/bot${env.TELEGRAM_BOT_TOKEN}/setWebhook`, {
+  const res = await fetch(`https://api.telegram.org/bot${botToken}/setWebhook`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -348,6 +356,7 @@ export default {
             chatTitle: verified.payload.chat_title,
             chatType: verified.payload.chat_type,
             role: verified.payload.role || 'chat',
+            authMethod: verified.payload.auth_method || (verified.payload.role === 'admin' ? 'password' : verified.payload.role || 'chat'),
             lockedSourceId: verified.payload.source_id || 'all',
           };
         } else {
@@ -355,11 +364,14 @@ export default {
         }
       }
 
-      if (env?.DB && env?.TELEGRAM_BOT_TOKEN) {
-        const synced = await getSetting(env.DB, 'telegram_webhook_synced');
-        if (synced !== '1') {
-          const whSecret = await getOrInitWebhookSecret(env);
-          ctx.waitUntil(syncTelegramWebhook(env, url.origin, whSecret).catch(() => {}));
+      if (env?.DB) {
+        const botToken = await getTelegramBotToken(env);
+        if (botToken) {
+          const synced = await getSetting(env.DB, 'telegram_webhook_synced');
+          if (synced !== '1') {
+            const whSecret = await getOrInitWebhookSecret(env);
+            ctx.waitUntil(syncTelegramWebhook(env, url.origin, whSecret).catch(() => {}));
+          }
         }
       }
 
@@ -436,6 +448,7 @@ export default {
           ok: true,
           token,
           role: 'admin',
+          auth_method: 'password',
           chat_title: adminPayload.chat_title,
           chat_type: adminPayload.chat_type,
         });
@@ -463,15 +476,21 @@ export default {
           const body = await request.json();
           const currentPassword = String(body?.current_password || '');
           const newPassword = String(body?.new_password || '');
-          if (!currentPassword || !newPassword) {
-            return json({ error: 'Vui lòng nhập đầy đủ mật khẩu hiện tại và mật khẩu mới.' }, 400);
+          const isTeleAdminSession = auth.auth_method === 'tele_admin';
+          if (!newPassword) {
+            return json({ error: 'Vui lòng nhập mật khẩu mới.' }, 400);
           }
           if (newPassword.length < 6) {
             return json({ error: 'Mật khẩu mới phải có ít nhất 6 ký tự.' }, 400);
           }
-          const { password } = await getOrInitAdminPassword(env);
-          if (!timingSafeEqual(currentPassword, password)) {
-            return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
+          if (!isTeleAdminSession) {
+            if (!currentPassword) {
+              return json({ error: 'Vui lòng nhập mật khẩu hiện tại.' }, 400);
+            }
+            const { password } = await getOrInitAdminPassword(env);
+            if (!timingSafeEqual(currentPassword, password)) {
+              return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
+            }
           }
           await setSetting(env.DB, 'admin_password', newPassword);
           await setSetting(env.DB, 'admin_logged_in', '1');
@@ -530,22 +549,73 @@ export default {
       if (pathname === '/api/admin/settings' && request.method === 'GET') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xem cài đặt hệ thống.' }, 403);
         const webhookSecret = await getOrInitWebhookSecret(env);
+        const botToken = await getTelegramBotToken(env);
         let webhookSynced = (await getSetting(env.DB, 'telegram_webhook_synced')) === '1';
-        if (!webhookSynced && env.TELEGRAM_BOT_TOKEN) {
+        if (!webhookSynced && botToken) {
           const syncRes = await syncTelegramWebhook(env, url.origin, webhookSecret);
           webhookSynced = syncRes.ok;
         }
         const allowedDomain = (await getSetting(env.DB, 'allowed_domain')) || '';
+        const botUsername = (await getSetting(env.DB, 'telegram_bot_username')) || '';
         const telegramAdminUsers = await getTelegramAdminUsers(env.DB);
         const telegramMenuConfig = await getTelegramMenuConfig(env.DB);
         return json({
           allowed_domain: allowedDomain,
           webhook_secret: webhookSecret,
           webhook_synced: webhookSynced,
+          telegram_bot_token_configured: Boolean(botToken),
+          telegram_bot_token_masked: maskBotToken(botToken),
+          telegram_bot_username: botUsername,
           telegram_admin_users: telegramAdminUsers,
           telegram_menu_config: telegramMenuConfig,
           available_commands: TELEGRAM_BOT_COMMANDS,
         });
+      }
+
+      if (pathname === '/api/admin/telegram-bot' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình Telegram Bot API.' }, 403);
+        try {
+          const body = await request.json();
+          const botToken = String(body?.bot_token || '').trim();
+          if (!/^\d+:[A-Za-z0-9_-]{20,}$/.test(botToken)) {
+            return json({ error: 'Telegram Bot Token không đúng định dạng (VD: 123456789:ABCdef...).' }, 400);
+          }
+
+          const meRes = await fetch(`https://api.telegram.org/bot${botToken}/getMe`);
+          const meData = await meRes.json().catch(() => ({}));
+          if (!meRes.ok || !meData.ok || !meData.result?.is_bot) {
+            return json({ error: `Bot Token không hợp lệ hoặc Telegram từ chối: ${meData.description || 'HTTP ' + meRes.status}` }, 400);
+          }
+
+          const botUsername = meData.result.username || '';
+          await setSetting(env.DB, 'telegram_bot_token', botToken);
+          await setSetting(env.DB, 'telegram_bot_username', botUsername);
+
+          const requestedDomain = normalizeDomain(body?.allowed_domain);
+          const effectiveDomain = requestedDomain || normalizeDomain(url.host);
+          await setSetting(env.DB, 'allowed_domain', effectiveDomain);
+
+          const newSecret = generateWebhookSecret(48);
+          await setSetting(env.DB, 'telegram_webhook_secret', newSecret);
+
+          const targetOrigin = effectiveDomain ? `${url.protocol}//${effectiveDomain}` : url.origin;
+          const syncRes = await syncTelegramWebhook(env, targetOrigin, newSecret);
+          const menuCfg = await getTelegramMenuConfig(env.DB);
+          await registerBotCommands(env, menuCfg).catch(() => {});
+
+          return json({
+            ok: true,
+            bot_username: botUsername,
+            telegram_bot_token_configured: true,
+            telegram_bot_token_masked: maskBotToken(botToken),
+            allowed_domain: effectiveDomain,
+            webhook_secret: newSecret,
+            webhook_synced: syncRes.ok,
+            sync_error: syncRes.error || null,
+          });
+        } catch (err) {
+          return json({ error: err?.message || 'Không thể cấu hình Telegram Bot API.' }, 400);
+        }
       }
 
       if (pathname === '/api/admin/domain' && request.method === 'POST') {
