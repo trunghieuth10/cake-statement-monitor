@@ -354,15 +354,21 @@ async function handleMenu(env, chatId) {
   });
 }
 
-async function handleConfig(request, env, chat) {
+async function handleConfig(request, env, chat, deps = {}) {
   const chatId = chat.id;
   const chatType = chat.type || 'private';
   const chatTitle = getChatTitle(chat);
   const baseUrl = env.WEB_UI_URL || new URL(request.url).origin;
 
+  const jti = crypto.randomUUID();
+  const expiresAt = Math.floor(Date.now() / 1000) + DEFAULT_MAGIC_LINK_TTL;
+  if (typeof deps.registerSession === 'function') {
+    await deps.registerSession(env, { jti, role: 'chat', chatId, expiresAt });
+  }
+
   const magicLink = await createMagicLink(
     baseUrl,
-    { role: 'chat', chat_id: chatId, chat_type: chatType, chat_title: chatTitle },
+    { role: 'chat', chat_id: chatId, chat_type: chatType, chat_title: chatTitle, jti },
     env.AUTH_SECRET,
     DEFAULT_MAGIC_LINK_TTL
   );
@@ -374,7 +380,7 @@ async function handleConfig(request, env, chat) {
 
   const text = [
     `⚙️ <b>Giao diện Web Dashboard &amp; Cấu hình</b>`,
-    `🔗 <a href="${escapeHtml(magicLink)}">Mở trang quản lý quỹ</a> (hiệu lực 24 giờ)`,
+    `🔗 <a href="${escapeHtml(magicLink)}">Mở trang quản lý quỹ</a> (tự hết hạn sau 5 phút không dùng hoặc khi đăng xuất)`,
     `💡 Hoặc gõ /list để cấu hình trực tiếp ngay trên Telegram.${groupNotice}`,
   ].join('\n');
 
@@ -723,7 +729,7 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
           await handleListConfig(env, chatId, deps);
           break;
         case 'config':
-          await handleConfig(request, env, message.chat);
+          await handleConfig(request, env, message.chat, deps);
           break;
         case 'add':
           await handleAdd(env, message, parsed.args, deps);

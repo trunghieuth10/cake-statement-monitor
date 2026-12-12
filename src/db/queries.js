@@ -70,6 +70,15 @@ export async function ensureSchema(db) {
           value TEXT NOT NULL,
           updated_at INTEGER NOT NULL DEFAULT (unixepoch())
         )`),
+        db.prepare(`CREATE TABLE IF NOT EXISTS user_sessions (
+          jti TEXT PRIMARY KEY,
+          role TEXT NOT NULL,
+          chat_id TEXT NOT NULL,
+          last_activity_at INTEGER NOT NULL,
+          expires_at INTEGER NOT NULL,
+          revoked INTEGER NOT NULL DEFAULT 0,
+          created_at INTEGER NOT NULL DEFAULT (unixepoch())
+        )`),
         db.prepare(`CREATE TABLE IF NOT EXISTS scan_logs (
           id INTEGER PRIMARY KEY AUTOINCREMENT,
           source_id INTEGER NOT NULL,
@@ -636,5 +645,65 @@ export async function deleteTransaction(db, txId, chatId = null) {
   return await db
     .prepare(`DELETE FROM transactions WHERE id = ?`)
     .bind(Number(txId))
+    .run();
+}
+
+export const SESSION_IDLE_TIMEOUT_SEC = 300; // 5 phút không hoạt động tự hết hạn
+
+export async function createSession(db, { jti, role, chatId, expiresAt, nowSec = Math.floor(Date.now() / 1000) }) {
+  if (!db || !jti) return null;
+  await db
+    .prepare(`DELETE FROM user_sessions WHERE expires_at <= ? OR (revoked = 1 AND last_activity_at < ?)`)
+    .bind(nowSec, nowSec - 86400)
+    .run()
+    .catch(() => {});
+
+  return await db
+    .prepare(`
+      INSERT INTO user_sessions (jti, role, chat_id, last_activity_at, expires_at, revoked)
+      VALUES (?, ?, ?, ?, ?, 0)
+      ON CONFLICT(jti) DO UPDATE SET
+        last_activity_at = excluded.last_activity_at,
+        expires_at = excluded.expires_at,
+        revoked = 0
+    `)
+    .bind(String(jti), String(role || 'chat'), String(chatId), nowSec, Number(expiresAt))
+    .run();
+}
+
+export async function validateAndTouchSession(db, jti, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!db || !jti) return { valid: false, error: 'Missing session' };
+  const row = await db
+    .prepare(`SELECT jti, role, chat_id, last_activity_at, expires_at, revoked FROM user_sessions WHERE jti = ?`)
+    .bind(String(jti))
+    .first();
+
+  if (!row) {
+    return { valid: false, error: 'Phiên đăng nhập không tồn tại hoặc đã hết hạn.' };
+  }
+  if (Number(row.revoked) === 1) {
+    return { valid: false, error: 'Phiên đăng nhập đã được đăng xuất.' };
+  }
+  if (Number(row.expires_at) <= nowSec) {
+    return { valid: false, error: 'Liên kết đăng nhập đã hết hạn.' };
+  }
+  if ((nowSec - Number(row.last_activity_at)) > SESSION_IDLE_TIMEOUT_SEC) {
+    await db.prepare(`UPDATE user_sessions SET revoked = 1 WHERE jti = ?`).bind(String(jti)).run().catch(() => {});
+    return { valid: false, error: 'Phiên đã tự hết hạn sau 5 phút không hoạt động.' };
+  }
+
+  await db
+    .prepare(`UPDATE user_sessions SET last_activity_at = ? WHERE jti = ?`)
+    .bind(nowSec, String(jti))
+    .run();
+
+  return { valid: true, session: row };
+}
+
+export async function revokeSession(db, jti) {
+  if (!db || !jti) return null;
+  return await db
+    .prepare(`UPDATE user_sessions SET revoked = 1 WHERE jti = ?`)
+    .bind(String(jti))
     .run();
 }

@@ -16,7 +16,7 @@ import {
   parseCsvImport,
 } from '../src/cake/parser.js';
 import { signMagicToken, verifyMagicToken } from '../src/telegram/auth.js';
-import { generateCsvString } from '../src/api/analytics.js';
+import { generateCsvString, escapeCsvCell } from '../src/api/analytics.js';
 import { renderBarChartPng } from '../src/cake/chart-png.js';
 import { shouldNotifyTx, isSourceDueForScan } from '../src/cron/scanner.js';
 
@@ -189,4 +189,23 @@ test('10. parseFlexibleTime và parseCsvImport phân tích CSV giao dịch cũ &
   assert.equal(items[1].txType, 'expense');
   assert.equal(items[1].amount, -120000);
   assert.equal(items[1].note, 'Team meeting');
+});
+
+test('11. escapeCsvCell chống CSV Formula Injection nhưng giữ nguyên số âm', () => {
+  assert.equal(escapeCsvCell('=SUM(1,2)'), `"'=SUM(1,2)"`);
+  assert.equal(escapeCsvCell('+1+1'), "'+1+1");
+  assert.equal(escapeCsvCell('@SUM(A1:A2)'), "'@SUM(A1:A2)");
+  assert.equal(escapeCsvCell(-52000), '-52000');
+});
+
+test('12. Session token có jti duy nhất cho mỗi lần ký', async () => {
+  const secret = 'test-secret-key-2026';
+  const t1 = await signMagicToken({ chat_id: '123', role: 'chat' }, secret, 86400);
+  const t2 = await signMagicToken({ chat_id: '123', role: 'chat' }, secret, 86400);
+  const v1 = await verifyMagicToken(t1, secret);
+  const v2 = await verifyMagicToken(t2, secret);
+  assert.equal(v1.valid, true);
+  assert.equal(v2.valid, true);
+  assert.ok(v1.payload.jti && v2.payload.jti);
+  assert.notEqual(v1.payload.jti, v2.payload.jti);
 });

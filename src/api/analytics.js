@@ -89,7 +89,11 @@ function buildFilterQuery(searchParams, auth, tableAlias = 't') {
 
 export function escapeCsvCell(value) {
   if (value === null || value === undefined) return '';
-  const str = String(value);
+  let str = String(value);
+  // Chống CSV Formula Injection (giữ nguyên số âm hợp lệ như -52000)
+  if (/^[=+\-@\t\r]/.test(str) && !/^-\d+(\.\d+)?$/.test(str)) {
+    str = `'${str}`;
+  }
   if (/[",\r\n]/.test(str)) {
     return `"${str.replace(/"/g, '""')}"`;
   }
@@ -182,7 +186,7 @@ export async function handleGetTransactions(request, env, auth) {
       totalPages,
     });
   } catch (err) {
-    return jsonResponse({ error: 'Failed to fetch transactions', message: err?.message }, 500);
+    return jsonResponse({ error: 'Failed to fetch transactions' }, 500);
   }
 }
 
@@ -300,7 +304,7 @@ export async function handleGetAnalytics(request, env, auth) {
       },
     });
   } catch (err) {
-    return jsonResponse({ error: 'Failed to fetch analytics', message: err?.message }, 500);
+    return jsonResponse({ error: 'Failed to fetch analytics' }, 500);
   }
 }
 
@@ -337,6 +341,6 @@ export async function handleExportCsv(request, env, auth) {
       },
     });
   } catch (err) {
-    return jsonResponse({ error: 'Failed to export CSV', message: err?.message }, 500);
+    return jsonResponse({ error: 'Failed to export CSV' }, 500);
   }
 }

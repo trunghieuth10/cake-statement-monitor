@@ -23,6 +23,9 @@ import {
   getTransactionById,
   updateTransaction,
   deleteTransaction,
+  createSession,
+  validateAndTouchSession,
+  revokeSession,
 } from './db/queries.js';
 import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
@@ -34,22 +37,38 @@ import {
 } from './api/analytics.js';
 import { renderAppHtml } from './ui/page.js';
 
+const SECURITY_HEADERS = {
+  'X-Content-Type-Options': 'nosniff',
+  'X-Frame-Options': 'DENY',
+  'Referrer-Policy': 'no-referrer',
+  'Cache-Control': 'no-store',
+};
+
+const HTML_CSP = [
+  "default-src 'self'",
+  "script-src 'self' 'unsafe-inline' https://cdn.tailwindcss.com https://cdn.jsdelivr.net",
+  "style-src 'self' 'unsafe-inline'",
+  "img-src 'self' data:",
+  "connect-src 'self'",
+  "frame-ancestors 'none'",
+].join('; ');
+
 function json(data, status = 200) {
   return new Response(JSON.stringify(data), {
     status,
     headers: {
       'Content-Type': 'application/json; charset=utf-8',
-      'Cache-Control': 'no-store',
+      ...SECURITY_HEADERS,
     },
   });
 }
 
 function timingSafeEqual(a, b) {
   if (typeof a !== 'string' || typeof b !== 'string') return false;
-  if (a.length !== b.length) return false;
-  let diff = 0;
-  for (let i = 0; i < a.length; i++) {
-    diff |= a.charCodeAt(i) ^ b.charCodeAt(i);
+  const maxLen = Math.max(a.length, b.length);
+  let diff = a.length ^ b.length;
+  for (let i = 0; i < maxLen; i++) {
+    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
   }
   return diff === 0;
 }
@@ -98,6 +117,13 @@ async function verifyActiveToken(token, env) {
     if (Number(verified.payload.sv || 1) !== currentSv) {
       return { valid: false, error: 'Liên kết chia sẻ đã bị thu hồi.' };
     }
+    return verified;
+  }
+  if (env?.DB && verified.payload?.jti) {
+    const sess = await validateAndTouchSession(env.DB, verified.payload.jti);
+    if (!sess.valid) {
+      return { valid: false, error: sess.error };
+    }
   }
   return verified;
 }
@@ -143,6 +169,7 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
 }
 
 const botDeps = {
+  registerSession: (env, session) => createSession(env.DB, session),
   addSource: (env, chatId, url, meta) =>
     addAndSyncSource(env, chatId, url, { ...meta, sendInitialSummary: true }),
   getSourcesStatus: (env, chatId) => getSourcesByChat(env.DB, chatId),
@@ -215,12 +242,23 @@ export default {
       }
 
       return new Response(renderAppHtml(initialContext), {
-        headers: { 'Content-Type': 'text/html; charset=utf-8' },
+        headers: {
+          'Content-Type': 'text/html; charset=utf-8',
+          'Content-Security-Policy': HTML_CSP,
+          ...SECURITY_HEADERS,
+        },
       });
     }
 
     if (pathname === '/api/auth/login' && request.method === 'POST') {
       try {
+        const nowSec = Math.floor(Date.now() / 1000);
+        const lockedUntil = Number((await getSetting(env.DB, 'login_locked_until')) || 0);
+        if (lockedUntil > nowSec) {
+          const waitMin = Math.ceil((lockedUntil - nowSec) / 60);
+          return json({ error: `Đăng nhập sai quá nhiều lần. Vui lòng thử lại sau ${waitMin} phút.` }, 429);
+        }
+
         const body = await request.json();
         const inputPassword = String(body?.password || '');
         if (!inputPassword) {
@@ -229,20 +267,40 @@ export default {
 
         const { password, fromEnv } = await getOrInitAdminPassword(env);
         if (!timingSafeEqual(inputPassword, password)) {
+          const failCount = Number((await getSetting(env.DB, 'login_fail_count')) || 0) + 1;
+          await setSetting(env.DB, 'login_fail_count', String(failCount));
+          if (failCount >= 5) {
+            await setSetting(env.DB, 'login_locked_until', String(nowSec + 900));
+            await setSetting(env.DB, 'login_fail_count', '0');
+            return json({ error: 'Đăng nhập sai 5 lần liên tiếp. Tài khoản bị tạm khóa 15 phút.' }, 429);
+          }
           return json({ error: 'Mật khẩu quản trị không đúng.' }, 401);
         }
 
+        await setSetting(env.DB, 'login_fail_count', '0');
+        await setSetting(env.DB, 'login_locked_until', '0');
         if (!fromEnv) {
           await setSetting(env.DB, 'admin_logged_in', '1');
         }
 
+        const jti = crypto.randomUUID();
+        const ttl = 7 * 86400;
+        await createSession(env.DB, {
+          jti,
+          role: 'admin',
+          chatId: 'admin',
+          expiresAt: nowSec + ttl,
+          nowSec,
+        });
+
         const adminPayload = {
+          jti,
           chat_id: 'admin',
           chat_type: 'admin',
           chat_title: 'Quản trị viên (Admin)',
           role: 'admin',
         };
-        const token = await signMagicToken(adminPayload, env.AUTH_SECRET, 7 * 86400);
+        const token = await signMagicToken(adminPayload, env.AUTH_SECRET, ttl);
 
         return json({
           ok: true,
@@ -261,6 +319,13 @@ export default {
       if (!auth) return json({ error: 'Unauthorized' }, 401);
       const isAdmin = auth.role === 'admin';
       const isViewer = auth.role === 'viewer';
+
+      if (pathname === '/api/auth/logout' && request.method === 'POST') {
+        if (auth.jti && !isViewer) {
+          await revokeSession(env.DB, auth.jti);
+        }
+        return json({ ok: true });
+      }
 
       if (pathname === '/api/auth/change-password' && request.method === 'POST') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền đổi mật khẩu.' }, 403);
