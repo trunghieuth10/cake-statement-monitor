@@ -95,14 +95,17 @@ export function renderAppHtml(initialContext = {}) {
             </div>
           </div>
 
-          <div class="flex items-center gap-2.5">
-            <button id="btn-refresh" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-sm font-medium transition">
+          <div class="flex flex-wrap items-center gap-2">
+            <button id="btn-refresh" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-medium transition">
               Làm mới
             </button>
-            <button id="btn-scan-all" type="button" class="inline-flex items-center gap-1.5 px-4 py-2 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold transition shadow-sm">
+            <button id="btn-open-share" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs sm:text-sm font-semibold transition">
+              Chia sẻ
+            </button>
+            <button id="btn-scan-all" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-xs sm:text-sm font-semibold transition shadow-sm">
               Quét ngay
             </button>
-            <button id="btn-logout" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-slate-600 text-sm font-medium transition">
+            <button id="btn-logout" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-slate-600 text-xs sm:text-sm font-medium transition">
               Đăng xuất
             </button>
           </div>
@@ -115,9 +118,6 @@ export function renderAppHtml(initialContext = {}) {
           <button type="button" data-tab="settings" class="tab-btn whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm border-transparent text-slate-500 hover:text-slate-700">
             Cấu hình Quỹ (<span id="settings-fund-count">0</span>)
           </button>
-          <button type="button" data-tab="share" class="tab-btn whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm border-transparent text-slate-500 hover:text-slate-700">
-            Chia sẻ Dashboard
-          </button>
           <button type="button" data-tab="admin-settings" class="hidden tab-btn whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm border-transparent text-slate-500 hover:text-slate-700">
             Cài đặt
           </button>
@@ -127,55 +127,86 @@ export function renderAppHtml(initialContext = {}) {
 
     <main class="flex-1 max-w-7xl w-full mx-auto px-4 sm:px-6 lg:px-8 py-6">
       <!-- TAB 1: DASHBOARD -->
-      <section id="tab-dashboard" class="space-y-6">
-        <div class="bg-white border border-slate-200 rounded-2xl p-4 shadow-xs grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-12 gap-3 items-end">
-          <div class="lg:col-span-3">
-            <label class="block text-xs font-medium text-slate-600 mb-1">Quỹ Cake</label>
-            <select id="filter-fund" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
-              <option value="all">Tất cả các quỹ</option>
-            </select>
+      <section id="tab-dashboard" class="space-y-5">
+        <div class="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-4 shadow-xs space-y-3">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <div class="flex flex-wrap items-center gap-1.5">
+              <button type="button" data-preset="today" class="date-preset-btn px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700">Hôm nay</button>
+              <button type="button" data-preset="7d" class="date-preset-btn px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700">7 ngày</button>
+              <button type="button" data-preset="month" class="date-preset-btn px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700">Tháng này</button>
+              <button type="button" data-preset="prev_month" class="date-preset-btn px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700">Tháng trước</button>
+              <button type="button" data-preset="year" class="date-preset-btn px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700">Năm nay</button>
+              <button type="button" data-preset="all" class="date-preset-btn px-2.5 py-1 rounded-lg border border-cake-200 bg-cake-50 text-xs font-semibold text-cake-700">Tất cả</button>
+            </div>
+            <button type="button" id="btn-reset-filters" class="text-xs font-medium text-slate-500 hover:text-rose-600">Xóa lọc</button>
           </div>
-          <div class="lg:col-span-2">
-            <label class="block text-xs font-medium text-slate-600 mb-1">Từ ngày</label>
-            <input id="filter-from" type="date" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
-          </div>
-          <div class="lg:col-span-2">
-            <label class="block text-xs font-medium text-slate-600 mb-1">Đến ngày</label>
-            <input id="filter-to" type="date" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
-          </div>
-          <div class="lg:col-span-2">
-            <label class="block text-xs font-medium text-slate-600 mb-1">Loại</label>
-            <select id="filter-type" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
-              <option value="all">Tất cả</option>
-              <option value="income">Chỉ Thu (+)</option>
-              <option value="expense">Chỉ Chi (-)</option>
-            </select>
-          </div>
-          <div class="lg:col-span-3">
-            <label class="block text-xs font-medium text-slate-600 mb-1">Tìm kiếm</label>
-            <input id="filter-search" type="text" placeholder="Đối tác hoặc nội dung..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+
+          <div class="grid grid-cols-2 lg:grid-cols-12 gap-2.5 sm:gap-3 items-end">
+            <div class="col-span-1 lg:col-span-2">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Quỹ Cake</label>
+              <select id="filter-fund" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs sm:text-sm">
+                <option value="all">Tất cả các quỹ</option>
+              </select>
+            </div>
+            <div class="col-span-1 lg:col-span-2">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Loại GD</label>
+              <select id="filter-type" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs sm:text-sm">
+                <option value="all">Tất cả</option>
+                <option value="income">Chỉ Thu (+)</option>
+                <option value="expense">Chỉ Chi (-)</option>
+              </select>
+            </div>
+            <div class="col-span-1 lg:col-span-2">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Từ ngày</label>
+              <input id="filter-from" type="date" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs sm:text-sm" />
+            </div>
+            <div class="col-span-1 lg:col-span-2">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Đến ngày</label>
+              <input id="filter-to" type="date" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs sm:text-sm" />
+            </div>
+            <div class="col-span-1 lg:col-span-2">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Tiền tối thiểu</label>
+              <input id="filter-min-amount" type="number" min="0" placeholder="VD: 50000" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs sm:text-sm" />
+            </div>
+            <div class="col-span-1 lg:col-span-2">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Tiền tối đa</label>
+              <input id="filter-max-amount" type="number" min="0" placeholder="Không giới hạn" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs sm:text-sm" />
+            </div>
+            <div class="col-span-1 lg:col-span-3">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Sắp xếp</label>
+              <select id="filter-sort" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-2.5 py-2 text-xs sm:text-sm">
+                <option value="newest">Mới nhất</option>
+                <option value="oldest">Cũ nhất</option>
+                <option value="amount_desc">Số tiền lớn nhất</option>
+                <option value="amount_asc">Số tiền nhỏ nhất</option>
+              </select>
+            </div>
+            <div class="col-span-1 lg:col-span-9">
+              <label class="block text-[11px] font-semibold text-slate-600 mb-1">Tìm kiếm</label>
+              <input id="filter-search" type="text" placeholder="Đối tác, nội dung hoặc ghi chú..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+            </div>
           </div>
         </div>
 
-        <div class="grid grid-cols-1 sm:grid-cols-2 lg:grid-cols-4 gap-4">
-          <div class="bg-white border border-slate-200 rounded-2xl p-5">
-            <div class="text-xs font-semibold uppercase text-slate-500 mb-2">Số dư hiện tại</div>
-            <div id="kpi-balance" class="text-2xl font-bold text-slate-900 tabular-nums">0 đ</div>
+        <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
+          <div class="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5">
+            <div class="text-[11px] sm:text-xs font-semibold uppercase text-slate-500 mb-1.5">Số dư hiện tại</div>
+            <div id="kpi-balance" class="text-lg sm:text-2xl font-bold text-slate-900 tabular-nums truncate">0 đ</div>
           </div>
-          <div class="bg-white border border-slate-200 rounded-2xl p-5">
-            <div class="text-xs font-semibold uppercase text-slate-500 mb-2">Tổng Thu (trong kỳ)</div>
-            <div id="kpi-income" class="text-2xl font-bold text-emerald-600 tabular-nums">+0 đ</div>
-            <div id="kpi-income-count" class="text-xs text-slate-500 mt-1">0 giao dịch</div>
+          <div class="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5">
+            <div class="text-[11px] sm:text-xs font-semibold uppercase text-slate-500 mb-1.5">Tổng Thu (trong kỳ)</div>
+            <div id="kpi-income" class="text-lg sm:text-2xl font-bold text-emerald-600 tabular-nums truncate">+0 đ</div>
+            <div id="kpi-income-count" class="text-[11px] sm:text-xs text-slate-500 mt-1">0 giao dịch</div>
           </div>
-          <div class="bg-white border border-slate-200 rounded-2xl p-5">
-            <div class="text-xs font-semibold uppercase text-slate-500 mb-2">Tổng Chi (trong kỳ)</div>
-            <div id="kpi-expense" class="text-2xl font-bold text-rose-600 tabular-nums">-0 đ</div>
-            <div id="kpi-expense-count" class="text-xs text-slate-500 mt-1">0 giao dịch</div>
+          <div class="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5">
+            <div class="text-[11px] sm:text-xs font-semibold uppercase text-slate-500 mb-1.5">Tổng Chi (trong kỳ)</div>
+            <div id="kpi-expense" class="text-lg sm:text-2xl font-bold text-rose-600 tabular-nums truncate">-0 đ</div>
+            <div id="kpi-expense-count" class="text-[11px] sm:text-xs text-slate-500 mt-1">0 giao dịch</div>
           </div>
-          <div class="bg-white border border-slate-200 rounded-2xl p-5">
-            <div class="text-xs font-semibold uppercase text-slate-500 mb-2">Chênh lệch ròng</div>
-            <div id="kpi-net-flow" class="text-2xl font-bold text-indigo-600 tabular-nums">0 đ</div>
-            <div id="kpi-tx-count" class="text-xs text-slate-500 mt-1">Tổng 0 giao dịch</div>
+          <div class="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5">
+            <div class="text-[11px] sm:text-xs font-semibold uppercase text-slate-500 mb-1.5">Chênh lệch ròng</div>
+            <div id="kpi-net-flow" class="text-lg sm:text-2xl font-bold text-indigo-600 tabular-nums truncate">0 đ</div>
+            <div id="kpi-tx-count" class="text-[11px] sm:text-xs text-slate-500 mt-1">Tổng 0 giao dịch</div>
           </div>
         </div>
 
@@ -295,56 +326,6 @@ export function renderAppHtml(initialContext = {}) {
         </div>
       </section>
 
-      <!-- TAB 3: SHARE DASHBOARD -->
-      <section id="tab-share" class="hidden max-w-2xl mx-auto">
-        <div id="public-share-card" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
-          <div>
-            <h2 class="text-base font-bold text-slate-900">Chia sẻ Public Dashboard (Chỉ xem)</h2>
-            <p class="text-xs text-slate-500 mt-1">Tạo liên kết chỉ xem cho người khác theo dõi sao kê mà không thể chỉnh sửa hay cấu hình quỹ.</p>
-          </div>
-          <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
-            <div>
-              <label class="block text-xs font-semibold text-slate-700 mb-1">Phạm vi quỹ</label>
-              <select id="share-source" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
-                <option value="all">Tất cả các quỹ</option>
-              </select>
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-700 mb-1">Thời hạn (số)</label>
-              <input id="share-ttl-value" type="number" min="1" value="7" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
-            </div>
-            <div>
-              <label class="block text-xs font-semibold text-slate-700 mb-1">Đơn vị thời gian</label>
-              <select id="share-ttl-unit" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
-                <option value="minute">Phút</option>
-                <option value="hour">Giờ</option>
-                <option value="day" selected>Ngày</option>
-                <option value="week">Tuần</option>
-                <option value="month">Tháng</option>
-                <option value="year">Năm</option>
-              </select>
-            </div>
-          </div>
-          <div class="flex flex-wrap gap-2">
-            <button id="btn-create-share" type="button" class="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition">
-              Tạo link chia sẻ
-            </button>
-            <button id="btn-revoke-share" type="button" class="hidden py-2.5 px-4 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold transition">
-              Thu hồi toàn bộ link cũ
-            </button>
-          </div>
-          <div id="share-result-wrap" class="hidden space-y-2 pt-1">
-            <label class="block text-xs font-semibold text-slate-700">Liên kết Public Dashboard:</label>
-            <div class="flex gap-2">
-              <input id="share-url-output" type="text" readonly class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-700" />
-              <button id="btn-copy-share" type="button" class="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
-                Copy
-              </button>
-            </div>
-          </div>
-        </div>
-      </section>
-
       <!-- TAB 4: ADMIN SETTINGS -->
       <section id="tab-admin-settings" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
         <div class="lg:col-span-5 space-y-6">
@@ -454,6 +435,60 @@ export function renderAppHtml(initialContext = {}) {
         </div>
       </section>
     </main>
+  </div>
+
+
+  <!-- Modal: Share Public Dashboard -->
+  <div id="share-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 backdrop-blur-xs flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-lg w-full p-6 space-y-5">
+      <div class="flex items-center justify-between">
+        <div>
+          <h3 class="text-base font-bold text-slate-900">Chia sẻ Public Dashboard (Chỉ xem)</h3>
+          <p class="text-xs text-slate-500 mt-0.5">Tạo liên kết chỉ xem cho người khác theo dõi sao kê.</p>
+        </div>
+        <button type="button" id="btn-close-share-modal" class="text-slate-400 hover:text-slate-600 text-lg font-bold">&times;</button>
+      </div>
+      <div class="grid grid-cols-1 sm:grid-cols-3 gap-3">
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Phạm vi quỹ</label>
+          <select id="share-source" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+            <option value="all">Tất cả các quỹ</option>
+          </select>
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Thời hạn (số)</label>
+          <input id="share-ttl-value" type="number" min="1" value="7" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm" />
+        </div>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Đơn vị</label>
+          <select id="share-ttl-unit" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+            <option value="minute">Phút</option>
+            <option value="hour">Giờ</option>
+            <option value="day" selected>Ngày</option>
+            <option value="week">Tuần</option>
+            <option value="month">Tháng</option>
+            <option value="year">Năm</option>
+          </select>
+        </div>
+      </div>
+      <div class="flex flex-wrap gap-2">
+        <button id="btn-create-share" type="button" class="flex-1 py-2.5 px-4 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-sm font-semibold transition">
+          Tạo link chia sẻ
+        </button>
+        <button id="btn-revoke-share" type="button" class="hidden py-2.5 px-4 rounded-xl border border-rose-200 text-rose-600 hover:bg-rose-50 text-xs font-semibold transition">
+          Thu hồi link cũ
+        </button>
+      </div>
+      <div id="share-result-wrap" class="hidden space-y-2 pt-1">
+        <label class="block text-xs font-semibold text-slate-700">Liên kết Public Dashboard:</label>
+        <div class="flex gap-2">
+          <input id="share-url-output" type="text" readonly class="flex-1 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono text-slate-700" />
+          <button id="btn-copy-share" type="button" class="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-xs font-semibold text-slate-700">
+            Copy
+          </button>
+        </div>
+      </div>
+    </div>
   </div>
 
   <!-- Modal: Edit / Note Transaction -->
@@ -667,7 +702,7 @@ export function renderAppHtml(initialContext = {}) {
       document.getElementById('header-user-name').textContent = CHAT_TITLE;
       const badge = document.getElementById('header-chat-badge');
       const settingsTabBtn = document.querySelector('[data-tab="settings"]');
-      const shareTabBtn = document.querySelector('[data-tab="share"]');
+      const openShareBtn = document.getElementById('btn-open-share');
       const adminTabBtn = document.querySelector('[data-tab="admin-settings"]');
       const scanAllBtn = document.getElementById('btn-scan-all');
       const logoutBtn = document.getElementById('btn-logout');
@@ -676,7 +711,7 @@ export function renderAppHtml(initialContext = {}) {
         badge.textContent = 'Public (Chỉ xem)';
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
         settingsTabBtn.classList.add('hidden');
-        shareTabBtn.classList.add('hidden');
+        openShareBtn.classList.add('hidden');
         adminTabBtn.classList.add('hidden');
         scanAllBtn.classList.add('hidden');
         logoutBtn.classList.add('hidden');
@@ -688,7 +723,7 @@ export function renderAppHtml(initialContext = {}) {
         badge.textContent = 'Admin';
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200';
         settingsTabBtn.classList.remove('hidden');
-        shareTabBtn.classList.remove('hidden');
+        openShareBtn.classList.remove('hidden');
         adminTabBtn.classList.remove('hidden');
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
@@ -701,7 +736,7 @@ export function renderAppHtml(initialContext = {}) {
         badge.textContent = CHAT_TYPE === 'private' ? 'Cá nhân' : 'Nhóm';
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-100';
         settingsTabBtn.classList.remove('hidden');
-        shareTabBtn.classList.remove('hidden');
+        openShareBtn.classList.remove('hidden');
         adminTabBtn.classList.add('hidden');
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
@@ -785,11 +820,17 @@ export function renderAppHtml(initialContext = {}) {
       const from = document.getElementById('filter-from').value;
       const to = document.getElementById('filter-to').value;
       const type = document.getElementById('filter-type').value;
+      const minAmt = document.getElementById('filter-min-amount').value.trim();
+      const maxAmt = document.getElementById('filter-max-amount').value.trim();
+      const sort = document.getElementById('filter-sort').value;
       const q = document.getElementById('filter-search').value.trim();
       if (f && f !== 'all') p.set('source_id', f);
       if (from) p.set('from', from);
       if (to) p.set('to', to);
       if (type && type !== 'all') p.set('tx_type', type);
+      if (minAmt && Number(minAmt) > 0) p.set('min_amount', minAmt);
+      if (maxAmt && Number(maxAmt) > 0) p.set('max_amount', maxAmt);
+      if (sort && sort !== 'newest') p.set('sort', sort);
       if (q) p.set('q', q);
       return p;
     }
@@ -905,18 +946,48 @@ export function renderAppHtml(initialContext = {}) {
         options: { responsive: true, maintainAspectRatio: false }
       });
 
+      const expBtn = document.getElementById('doughnut-mode-expense');
+      const incBtn = document.getElementById('doughnut-mode-income');
+      const isExp = state.doughnutMode === 'expense';
+      expBtn.className = isExp ? 'px-2.5 py-1 rounded-md bg-white text-slate-900 shadow-xs font-semibold' : 'px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900';
+      incBtn.className = !isExp ? 'px-2.5 py-1 rounded-md bg-white text-slate-900 shadow-xs font-semibold' : 'px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900';
+
       const list = state.analytics.top_counterparties?.[state.doughnutMode] || [];
+      const totalSum = list.reduce((s, i) => s + Number(i.total || 0), 0);
       if (state.partnersChart) state.partnersChart.destroy();
       state.partnersChart = new Chart(document.getElementById('chart-partners'), {
         type: 'doughnut',
         data: {
-          labels: list.map(i => i.name),
+          labels: list.map(i => i.name.length > 22 ? i.name.slice(0, 20) + '…' : i.name),
           datasets: [{
             data: list.map(i => i.total),
-            backgroundColor: ['#ec4899', '#6366f1', '#10b981', '#f59e0b', '#06b6d4', '#8b5cf6']
+            backgroundColor: ['#f43f5e', '#6366f1', '#10b981', '#f59e0b', '#0ea5e9', '#8b5cf6'],
+            borderColor: '#ffffff',
+            borderWidth: 2,
+            borderRadius: 6,
+            hoverOffset: 6
           }]
         },
-        options: { responsive: true, maintainAspectRatio: false }
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          cutout: '64%',
+          plugins: {
+            legend: {
+              position: 'bottom',
+              labels: { boxWidth: 10, boxHeight: 10, usePointStyle: true, pointStyle: 'circle', padding: 10, font: { size: 11 } }
+            },
+            tooltip: {
+              callbacks: {
+                label: (ctx) => {
+                  const val = Number(ctx.raw || 0);
+                  const pct = totalSum > 0 ? ((val / totalSum) * 100).toFixed(1) : '0';
+                  return ' ' + fmtVND(val) + ' (' + pct + '%)';
+                }
+              }
+            }
+          }
+        }
       });
     }
 
@@ -945,7 +1016,7 @@ export function renderAppHtml(initialContext = {}) {
           <tr class="hover:bg-slate-50">
             <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">\${esc(tx.tx_time_str)}</td>
             <td class="px-4 py-3 text-xs font-medium">\${esc(tx.source_name || tx.source_id)}</td>
-            <td class="px-4 py-3"><span class="px-2 py-0.5 rounded-full text-xs font-semibold \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span></td>
+            <td class="px-4 py-3 whitespace-nowrap"><span class="inline-block px-2 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span></td>
             <td class="px-4 py-3 font-medium text-slate-800">\${esc(tx.description || tx.title)}</td>
             <td class="px-4 py-3 text-xs text-slate-500"><div>\${esc(tx.detail)}</div>\${noteHtml}</td>
             <td class="px-4 py-3 text-right font-bold tabular-nums \${isInc ? 'text-emerald-600' : 'text-rose-600'}">\${isInc ? '+' : ''}\${fmtVND(tx.amount)}</td>
@@ -1111,7 +1182,6 @@ export function renderAppHtml(initialContext = {}) {
         const target = btn.dataset.tab;
         document.getElementById('tab-dashboard').classList.toggle('hidden', target !== 'dashboard');
         document.getElementById('tab-settings').classList.toggle('hidden', target !== 'settings');
-        document.getElementById('tab-share').classList.toggle('hidden', target !== 'share');
         document.getElementById('tab-admin-settings').classList.toggle('hidden', target !== 'admin-settings');
         document.querySelectorAll('.tab-btn').forEach(b => {
           const active = b.dataset.tab === target;
@@ -1160,10 +1230,68 @@ export function renderAppHtml(initialContext = {}) {
       } catch (err) { toast(err.message, true); }
     });
 
-    ['filter-fund', 'filter-from', 'filter-to', 'filter-type'].forEach(id => {
+    document.getElementById('btn-open-share').addEventListener('click', () => {
+      document.getElementById('share-modal').classList.remove('hidden');
+    });
+    document.getElementById('btn-close-share-modal').addEventListener('click', () => {
+      document.getElementById('share-modal').classList.add('hidden');
+    });
+
+    function toYmdVn(d) {
+      const vn = new Date(d.getTime() + 7 * 3600 * 1000);
+      return vn.toISOString().slice(0, 10);
+    }
+    document.querySelectorAll('.date-preset-btn').forEach(btn => {
+      btn.addEventListener('click', () => {
+        const p = btn.dataset.preset;
+        const now = new Date();
+        const vnNow = new Date(now.getTime() + 7 * 3600 * 1000);
+        const y = vnNow.getUTCFullYear();
+        const m = vnNow.getUTCMonth();
+        const todayStr = toYmdVn(now);
+        let from = '', to = '';
+        if (p === 'today') { from = todayStr; to = todayStr; }
+        else if (p === '7d') { from = toYmdVn(new Date(now.getTime() - 6 * 86400000)); to = todayStr; }
+        else if (p === 'month') { from = y + '-' + String(m + 1).padStart(2, '0') + '-01'; to = todayStr; }
+        else if (p === 'prev_month') {
+          const pm = m === 0 ? 11 : m - 1;
+          const py = m === 0 ? y - 1 : y;
+          const lastDay = new Date(Date.UTC(py, pm + 1, 0)).getUTCDate();
+          from = py + '-' + String(pm + 1).padStart(2, '0') + '-01';
+          to = py + '-' + String(pm + 1).padStart(2, '0') + '-' + String(lastDay).padStart(2, '0');
+        }
+        else if (p === 'year') { from = y + '-01-01'; to = todayStr; }
+
+        document.getElementById('filter-from').value = from;
+        document.getElementById('filter-to').value = to;
+        document.querySelectorAll('.date-preset-btn').forEach(b => {
+          const active = b.dataset.preset === p;
+          b.className = active
+            ? 'date-preset-btn px-2.5 py-1 rounded-lg border border-cake-200 bg-cake-50 text-xs font-semibold text-cake-700'
+            : 'date-preset-btn px-2.5 py-1 rounded-lg border border-slate-200 bg-slate-50 hover:bg-slate-100 text-xs font-medium text-slate-700';
+        });
+        state.page = 1;
+        loadDashboard();
+      });
+    });
+
+    document.getElementById('btn-reset-filters').addEventListener('click', () => {
+      if (ROLE !== 'viewer' || LOCKED_SOURCE_ID === 'all') document.getElementById('filter-fund').value = 'all';
+      document.getElementById('filter-type').value = 'all';
+      document.getElementById('filter-from').value = '';
+      document.getElementById('filter-to').value = '';
+      document.getElementById('filter-min-amount').value = '';
+      document.getElementById('filter-max-amount').value = '';
+      document.getElementById('filter-sort').value = 'newest';
+      document.getElementById('filter-search').value = '';
+      state.page = 1;
+      loadDashboard();
+    });
+
+    ['filter-fund', 'filter-from', 'filter-to', 'filter-type', 'filter-sort'].forEach(id => {
       document.getElementById(id).addEventListener('change', () => { state.page = 1; loadDashboard(); });
     });
-    document.getElementById('filter-search').addEventListener('input', () => { state.page = 1; loadDashboard(); });
+    ['filter-search', 'filter-min-amount', 'filter-max-amount'].forEach(id => document.getElementById(id).addEventListener('input', () => { state.page = 1; loadDashboard(); }));
     document.getElementById('btn-prev-page').addEventListener('click', () => { if (state.page > 1) { state.page--; loadDashboard(); } });
     document.getElementById('btn-next-page').addEventListener('click', () => { if (state.page < state.totalPages) { state.page++; loadDashboard(); } });
     document.getElementById('btn-refresh').addEventListener('click', () => Promise.all([loadSources(), loadDashboard()]));

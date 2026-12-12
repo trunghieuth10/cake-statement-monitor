@@ -241,9 +241,10 @@ export async function sendTransactionAlert(env, chatId, source, tx, groupInfo = 
       ? `\n💰 <b>Số dư hiện tại:</b> <code>${escapeHtml(formatVND(currentBalance))}</code>`
       : '';
 
+  const header = isIncome ? '🟢 <b>GIAO DỊCH THU MỚI</b>' : '🔴 <b>GIAO DỊCH CHI MỚI</b>';
   const text = [
-    `🏦 <b>Biến động quỹ: ${fundName}</b>`,
-    `${badge}: <b>${sign}${escapeHtml(formatVND(rawAmount))}</b>`,
+    `${header} — <b>${fundName}</b>`,
+    `💵 <b>Số tiền:</b> <code>${sign}${escapeHtml(formatVND(Math.abs(rawAmount)))}</code>`,
     `👤 <b>Đối tác:</b> ${counterparty}`,
     `📝 <b>Nội dung:</b> ${detail}`,
     `🕒 <b>Thời gian:</b> ${timeStr}${balanceLine}`,
@@ -662,11 +663,12 @@ async function handleStatus(env, chatId, deps) {
     const intervalLabel = formatIntervalLabel(src.scan_interval_minutes || 5);
     const name = escapeHtml(src.alias_name || src.encoded_id);
     lines.push(
-      `${statusIcon} ${notifyIcon} <b>#${src.id} — ${name}</b> (mỗi ${intervalLabel})`,
-      `• Số dư: <code>${escapeHtml(formatVND(src.balance ?? 0))}</code>`,
-      `• 🟢 Tổng thu: <code>${escapeHtml(formatVND(src.total_income ?? 0))}</code> | 🔴 Tổng chi: <code>${escapeHtml(formatVND(src.total_expense ?? 0))}</code>`,
-      `• 🕒 Quét gần nhất: ${escapeHtml(formatDateTimeVN(src.last_scan_at))}`,
-      ''
+      `${statusIcon} ${notifyIcon} <b>#${src.id} — ${name}</b> <i>(${intervalLabel}/lần)</i>`,
+      `💰 Số dư: <b><code>${escapeHtml(formatVND(src.balance ?? 0))}</code></b>`,
+      `🟢 Tổng thu: <code>+${escapeHtml(formatVND(src.total_income ?? 0))}</code>`,
+      `🔴 Tổng chi: <code>-${escapeHtml(formatVND(src.total_expense ?? 0))}</code>`,
+      `🕒 Quét gần nhất: ${escapeHtml(formatDateTimeVN(src.last_scan_at))}`,
+      '───────────────'
     );
   }
   await sendMessage(env, chatId, lines.join('\n').trim());

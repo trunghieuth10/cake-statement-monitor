@@ -72,6 +72,18 @@ function buildFilterQuery(searchParams, auth, tableAlias = 't') {
     params.push(vnDateToEpoch(to, true));
   }
 
+  const minAmt = Number(searchParams.get('min_amount'));
+  if (Number.isFinite(minAmt) && minAmt > 0) {
+    conditions.push(`ABS(${prefix}amount) >= ?`);
+    params.push(Math.trunc(minAmt));
+  }
+
+  const maxAmt = Number(searchParams.get('max_amount'));
+  if (Number.isFinite(maxAmt) && maxAmt > 0) {
+    conditions.push(`ABS(${prefix}amount) <= ?`);
+    params.push(Math.trunc(maxAmt));
+  }
+
   const q = searchParams.get('q')?.trim();
   if (q) {
     const pattern = `%${escapeLike(q.toLowerCase())}%`;
@@ -171,7 +183,12 @@ export async function handleGetTransactions(request, env, auth) {
        FROM transactions t
        LEFT JOIN cake_sources s ON s.id = t.source_id
        WHERE ${whereSql}
-       ORDER BY t.tx_timestamp DESC, t.id DESC
+       ORDER BY ${
+         searchParams.get('sort') === 'oldest' ? 't.tx_timestamp ASC, t.id ASC' :
+         searchParams.get('sort') === 'amount_desc' ? 'ABS(t.amount) DESC, t.tx_timestamp DESC' :
+         searchParams.get('sort') === 'amount_asc' ? 'ABS(t.amount) ASC, t.tx_timestamp DESC' :
+         't.tx_timestamp DESC, t.id DESC'
+       }
        LIMIT ? OFFSET ?`
     ).bind(...params, limit, offset);
 
