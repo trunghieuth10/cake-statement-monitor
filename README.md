@@ -10,7 +10,7 @@
 ## Tính năng chính
 
 ### 1. Cơ chế quét sao kê Cake thông minh, dừng sớm & chống lỗi
-- **Cron tự động (`* * * * *`) với tần suất riêng từng quỹ:** Mỗi quỹ cấu hình chu kỳ quét riêng (1–1440 phút). Các quỹ dùng chung `encoded_id` được tự động gom nhóm chỉ gọi Cake 1 lần/lượt để tiết kiệm subrequest Cloudflare Free tier.
+- **Cron tự động (`*/2 * * * *`) với tần suất riêng từng quỹ:** Mỗi quỹ cấu hình chu kỳ quét riêng (1–1440 phút). Các quỹ dùng chung `encoded_id` được tự động gom nhóm chỉ gọi Cake 1 lần/lượt để tiết kiệm subrequest Cloudflare Free tier.
 - **Dừng sớm khi gặp giao dịch đã lưu (`stopOnHashes`):**
   - **Quét tăng dần (Cron định kỳ & Quét thủ công):** Nạp sẵn danh sách `tx_hash` gần đây từ D1; luôn tải trang 1 (`initial-statement-data`), nếu gặp bất kỳ giao dịch nào đã tồn tại thì hoàn tất lọc trang đó và **dừng ngay (`stoppedEarly = true`)**, không gọi tiếp `next_page`. Nếu tất cả giao dịch đều mới, lật tối đa **3 trang/lượt** (`DEFAULT_MAX_PAGES_INCREMENTAL = 3`).
   - **Quét lần đầu (`is_initial_sync = 1`) & Backfill lịch sử:** Quét tối đa **5 trang** (`DEFAULT_MAX_PAGES_INITIAL = 5`); nếu còn `next_page`, hệ thống lưu `backfill_cursor` để các lượt cron sau tự động tải tiếp nền (**10 trang/lượt**, tối đa **25 trang** khi gọi `/backfill`) cho đến khi hoàn tất toàn bộ lịch sử (`backfill_done = 1`).
