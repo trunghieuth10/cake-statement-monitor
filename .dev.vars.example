@@ -1,0 +1,6 @@
+# Cake Statement Monitor — KHÔNG CẦN cấu hình biến môi trường nào!
+# Toàn bộ cấu hình (mật khẩu Admin, AUTH_SECRET, Telegram Bot Token, Webhook Secret,
+# Allowed Domain, Tele Admin, Passkey, Sao lưu/Phục hồi) đều được tự khởi tạo
+# và quản lý trực tiếp trong D1 thông qua giao diện Web Admin sau khi triển khai.
+#
+# Chỉ cần gắn D1 binding `DB` trong wrangler.jsonc là chạy ngay.

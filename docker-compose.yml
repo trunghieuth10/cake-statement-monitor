@@ -1,0 +1,26 @@
+services:
+  cake-monitor:
+    build:
+      context: .
+      dockerfile: Dockerfile
+    container_name: cake-statement-monitor
+    restart: unless-stopped
+    ports:
+      - "${PORT:-8787}:8787"
+    environment:
+      PORT: "8787"
+      DB_PATH: "/data/cake_monitor.db"
+      ENABLE_CRON: "${ENABLE_CRON:-true}"
+      CRON_INTERVAL_SECONDS: "${CRON_INTERVAL_SECONDS:-60}"
+      TZ: "${TZ:-Asia/Ho_Chi_Minh}"
+      # Tùy chọn: bỏ trống để tự sinh và lưu trong SQLite
+      AUTH_SECRET: "${AUTH_SECRET:-}"
+      ADMIN_PASSWORD: "${ADMIN_PASSWORD:-}"
+      # Tùy chọn: điền domain HTTPS khi chạy sau Cloudflare Tunnel / Caddy / Nginx
+      # Ví dụ: https://cake.example.com
+      PUBLIC_URL: "${PUBLIC_URL:-}"
+    volumes:
+      - cake_monitor_data:/data
+
+volumes:
+  cake_monitor_data:

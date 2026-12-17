@@ -1,0 +1,552 @@
+// src/cake/parser.js
+
+const CAKE_STATEMENT_ORIGIN = 'https://statement.cake.vn';
+const CAKE_GW_ENDPOINT = 'https://gw.cake.vn/public/user-group-account/statement';
+const ENCODED_ID_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
+const INITIAL_DATA_SCRIPT_REGEX =
+  /<script\b[^>]*\bid=["']initial-statement-data["'][^>]*>([\s\S]*?)<\/script>/i;
+const CAKE_TIME_REGEX =
+  /^(\d{1,2})\/(\d{1,2})\/(\d{4}),?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/;
+
+const DEFAULT_HEADERS = {
+  'User-Agent':
+    'Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 (KHTML, like Gecko) Chrome/131.0.0.0 Safari/537.36',
+  Accept: 'text/html,application/json;q=0.9,*/*;q=0.8',
+  'Accept-Language': 'vi-VN,vi;q=0.9,en-US;q=0.8,en;q=0.7',
+};
+
+/**
+ * Trích xuất và validate `encoded_id` từ URL statement.cake.vn hoặc chuỗi ID thuần.
+ * Chống SSRF: chỉ chấp nhận hostname `statement.cake.vn`, không userinfo, không redirect.
+ */
+export function extractEncodedId(input) {
+  if (typeof input !== 'string') {
+    throw new Error('Input phải là chuỗi hợp lệ.');
+  }
+
+  const trimmed = input.trim();
+  if (!trimmed) {
+    throw new Error('Không tìm thấy encoded_id.');
+  }
+
+  let candidate = trimmed;
+
+  if (/^https?:\/\//i.test(trimmed) || trimmed.includes('statement.cake.vn')) {
+    const normalizedUrl = /^https?:\/\//i.test(trimmed)
+      ? trimmed
+      : `https://${trimmed}`;
+
+    let url;
+    try {
+      url = new URL(normalizedUrl);
+    } catch {
+      throw new Error('URL không hợp lệ.');
+    }
+
+    if (url.protocol !== 'https:' && url.protocol !== 'http:') {
+      throw new Error('Protocol không hợp lệ.');
+    }
+    if (url.username || url.password) {
+      throw new Error('URL không được chứa thông tin xác thực.');
+    }
+    if (url.hostname.toLowerCase() !== 'statement.cake.vn') {
+      throw new Error('Chỉ hỗ trợ domain statement.cake.vn.');
+    }
+
+    candidate = url.searchParams.get('encoded_id')?.trim() ?? '';
+  }
+
+  if (!candidate || !ENCODED_ID_REGEX.test(candidate)) {
+    throw new Error(
+      'encoded_id không hợp lệ (yêu cầu 8-128 ký tự A-Z, a-z, 0-9, _ hoặc -).'
+    );
+  }
+
+  return candidate;
+}
+
+/**
+ * Chuyển chuỗi thời gian Cake "DD/MM/YYYY, HH:mm" (UTC+7)
+ * sang ISO 8601 ("YYYY-MM-DDTHH:mm:ss+07:00"), timestampMs và timestampSec.
+ */
+export function parseCakeTime(timeStr) {
+  if (typeof timeStr !== 'string') {
+    throw new Error(`Thời gian không hợp lệ: ${String(timeStr)}`);
+  }
+
+  const match = timeStr.trim().match(CAKE_TIME_REGEX);
+  if (!match) {
+    throw new Error(`Sai định dạng thời gian Cake: "${timeStr}"`);
+  }
+
+  const day = Number(match[1]);
+  const month = Number(match[2]);
+  const year = Number(match[3]);
+  const hour = Number(match[4]);
+  const minute = Number(match[5]);
+  const second = match[6] ? Number(match[6]) : 0;
+
+  if (
+    month < 1 ||
+    month > 12 ||
+    day < 1 ||
+    day > 31 ||
+    hour > 23 ||
+    minute > 59 ||
+    second > 59
+  ) {
+    throw new Error(`Giá trị ngày/giờ vượt giới hạn: "${timeStr}"`);
+  }
+
+  const utcCheck = new Date(Date.UTC(year, month - 1, day, hour, minute, second));
+  if (
+    utcCheck.getUTCFullYear() !== year ||
+    utcCheck.getUTCMonth() !== month - 1 ||
+    utcCheck.getUTCDate() !== day
+  ) {
+    throw new Error(`Ngày không tồn tại trong lịch: "${timeStr}"`);
+  }
+
+  const pad = (n) => String(n).padStart(2, '0');
+  const iso = `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}+07:00`;
+  const timestamp = Date.parse(iso);
+
+  if (Number.isNaN(timestamp)) {
+    throw new Error(`Không thể tính timestamp từ: "${iso}"`);
+  }
+
+  return {
+    iso,
+    timestamp,
+    timestampSec: Math.floor(timestamp / 1000),
+  };
+}
+
+function stableSerialize(value) {
+  if (value === null || value === undefined) return '';
+  if (typeof value !== 'object') return String(value).trim().replace(/\s+/g, ' ');
+  if (Array.isArray(value)) {
+    return `[${value.map(stableSerialize).join(',')}]`;
+  }
+  const keys = Object.keys(value).sort();
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(value[k])}`).join(',')}}`;
+}
+
+/**
+ * Tạo SHA-256 hash duy nhất cho mỗi giao dịch bằng Web Crypto API.
+ */
+export async function computeTxHash(encodedId, tx) {
+  const payload = [
+    encodedId,
+    String(tx?.time ?? '').trim(),
+    String(Number(tx?.amount ?? 0)),
+    String(tx?.title ?? '').trim().replace(/\s+/g, ' '),
+    String(tx?.description ?? '').trim().replace(/\s+/g, ' '),
+    stableSerialize(tx?.detail),
+  ].join('|');
+
+  const bytes = new TextEncoder().encode(payload);
+  const digest = await crypto.subtle.digest('SHA-256', bytes);
+  const hashArray = Array.from(new Uint8Array(digest));
+  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+}
+
+/**
+ * Parse HTML chứa <script id="initial-statement-data">
+ */
+export function parseInitialStatementHtml(html) {
+  if (typeof html !== 'string' || !html) {
+    throw new Error('HTML đầu vào không hợp lệ.');
+  }
+  const match = html.match(INITIAL_DATA_SCRIPT_REGEX);
+  if (!match || !match[1]) {
+    throw new Error('Không tìm thấy <script id="initial-statement-data"> trong HTML.');
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(match[1].trim());
+  } catch (err) {
+    throw new Error(`Lỗi parse JSON initial-statement-data: ${err.message}`);
+  }
+  const data = parsed?.data ?? parsed;
+  if (!data || !Array.isArray(data.transactions)) {
+    throw new Error('Cấu trúc initial-statement-data không hợp lệ.');
+  }
+  return {
+    transactions: data.transactions,
+    groupInfo: data.group_info ?? null,
+    nextPage: data.next_page ?? null,
+  };
+}
+
+async function normalizeTransaction(encodedId, rawTx) {
+  const txHash = await computeTxHash(encodedId, rawTx);
+  const parsedTime = parseCakeTime(rawTx.time);
+  const amount = Math.trunc(Number(rawTx.amount ?? 0));
+
+  return {
+    txHash,
+    title: rawTx.title ?? 'Giao dịch',
+    description: rawTx.description ?? '',
+    icon: rawTx.icon ?? '',
+    amount,
+    txType: amount >= 0 ? 'income' : 'expense',
+    isRefund: Boolean(rawTx.is_refund),
+    detail: typeof rawTx.detail === 'string' ? rawTx.detail : rawTx.detail ? JSON.stringify(rawTx.detail) : '',
+    txTimeStr: rawTx.time,
+    timeIso: parsedTime.iso,
+    timestampMs: parsedTime.timestamp,
+    txTimestamp: parsedTime.timestampSec,
+  };
+}
+
+function isRetryableStatus(status) {
+  return status === 408 || status === 429 || (status >= 500 && status <= 599);
+}
+
+function makeHttpError(message, status) {
+  const err = new Error(message);
+  err.httpStatus = status;
+  err.retryable = isRetryableStatus(status);
+  return err;
+}
+
+async function fetchWithRetry(fn, { maxRetries = 2, retryDelayMs = 400 } = {}) {
+  let lastErr = null;
+  for (let attempt = 0; attempt <= maxRetries; attempt++) {
+    try {
+      return await fn();
+    } catch (err) {
+      lastErr = err;
+      // Chỉ retry lỗi mạng/timeout (không có httpStatus) hoặc HTTP 408/429/5xx
+      const retryable = err?.retryable === true || (err?.httpStatus === undefined && !err?.nonRetryable);
+      if (!retryable || attempt >= maxRetries) {
+        throw err;
+      }
+      const delay = retryDelayMs * (attempt + 1);
+      if (delay > 0) {
+        await new Promise((r) => setTimeout(r, delay));
+      }
+    }
+  }
+  throw lastErr;
+}
+
+async function fetchInitialHtmlPage(encodedId, timeoutMs) {
+  const url = `${CAKE_STATEMENT_ORIGIN}/view?encoded_id=${encodeURIComponent(encodedId)}`;
+  const res = await fetch(url, {
+    method: 'GET',
+    headers: DEFAULT_HEADERS,
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (res.status >= 300 && res.status < 400) {
+    const err = new Error(`Từ chối redirect (${res.status}) khi tải statement.`);
+    err.httpStatus = res.status;
+    err.retryable = false;
+    throw err;
+  }
+  if (!res.ok) {
+    throw makeHttpError(`Cake HTML HTTP ${res.status} khi tải statement.`, res.status);
+  }
+
+  const html = await res.text();
+  try {
+    return parseInitialStatementHtml(html);
+  } catch (err) {
+    err.nonRetryable = true;
+    throw err;
+  }
+}
+
+async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
+  const url = new URL(CAKE_GW_ENDPOINT);
+  url.searchParams.set('encoded_id', encodedId);
+  url.searchParams.set('next_page', nextPage);
+
+  const res = await fetch(url.toString(), {
+    method: 'GET',
+    headers: {
+      ...DEFAULT_HEADERS,
+      Accept: 'application/json',
+      Origin: CAKE_STATEMENT_ORIGIN,
+      Referer: `${CAKE_STATEMENT_ORIGIN}/`,
+    },
+    redirect: 'manual',
+    signal: AbortSignal.timeout(timeoutMs),
+  });
+
+  if (res.status >= 300 && res.status < 400) {
+    const err = new Error(`Từ chối redirect (${res.status}) từ Cake Gateway.`);
+    err.httpStatus = res.status;
+    err.retryable = false;
+    throw err;
+  }
+  if (!res.ok) {
+    throw makeHttpError(`Cake Gateway HTTP ${res.status} ở next_page.`, res.status);
+  }
+
+  const json = await res.json();
+  const data = json?.data;
+  if (!data || !Array.isArray(data.transactions)) {
+    const err = new Error('Phản hồi Cake Gateway không hợp lệ.');
+    err.nonRetryable = true;
+    throw err;
+  }
+
+  return {
+    transactions: data.transactions,
+    groupInfo: data.group_info ?? null,
+    nextPage: data.next_page ?? null,
+  };
+}
+
+/**
+ * Cào sao kê Cake:
+ * - Trang 1 lấy từ HTML initial-statement-data.
+ * - Các trang sau lặp qua `next_page` tối đa `maxPages`.
+ * - Dừng sớm ngay khi gặp giao dịch đã tồn tại trong `stopOnHashes`.
+ */
+export async function fetchCakeStatement(encodedIdOrUrl, options = {}) {
+  const {
+    maxPages = 5,
+    stopOnHashes = null,
+    startCursor = null,
+    timeoutMs = 10000,
+    maxRetries = 2,
+    retryDelayMs = 400,
+  } = options;
+
+  const encodedId = extractEncodedId(encodedIdOrUrl);
+  const knownHashes =
+    stopOnHashes instanceof Set
+      ? stopOnHashes
+      : Array.isArray(stopOnHashes)
+        ? new Set(stopOnHashes)
+        : null;
+
+  const collected = [];
+  const seenInRun = new Set();
+  let groupInfo = null;
+  let nextPage = startCursor || null;
+  let pagesFetched = 0;
+  let stoppedEarly = false;
+  let partialError = null;
+
+  while (pagesFetched < maxPages) {
+    let pageData;
+    try {
+      pageData = await fetchWithRetry(
+        () =>
+          pagesFetched === 0 && !startCursor
+            ? fetchInitialHtmlPage(encodedId, timeoutMs)
+            : fetchNextGatewayPage(encodedId, nextPage, timeoutMs),
+        { maxRetries, retryDelayMs }
+      );
+    } catch (err) {
+      if (pagesFetched > 0) {
+        // Giữ nguyên kết quả hợp lệ từ các trang trước và continuation cursor nextPage để lượt sau tiếp tục
+        partialError = err?.message || String(err);
+        break;
+      }
+      throw err;
+    }
+
+    pagesFetched += 1;
+    if (pageData.groupInfo) {
+      groupInfo = pageData.groupInfo;
+    }
+
+    let hitKnownHash = false;
+
+    for (const rawTx of pageData.transactions) {
+      const tx = await normalizeTransaction(encodedId, rawTx);
+
+      if (knownHashes?.has(tx.txHash)) {
+        hitKnownHash = true;
+        continue;
+      }
+
+      if (!seenInRun.has(tx.txHash)) {
+        seenInRun.add(tx.txHash);
+        collected.push(tx);
+      }
+    }
+
+    nextPage = pageData.nextPage;
+
+    if (hitKnownHash) {
+      stoppedEarly = true;
+      break;
+    }
+
+    if (!nextPage || pageData.transactions.length === 0) {
+      break;
+    }
+  }
+
+  return {
+    encodedId,
+    groupInfo,
+    transactions: collected,
+    pagesFetched,
+    stoppedEarly,
+    nextCursor: nextPage || null,
+    hasMore: Boolean(nextPage) && !stoppedEarly,
+    partialError,
+  };
+}
+
+export function parseFlexibleTime(input) {
+  const raw = String(input || '').trim();
+  if (!raw) throw new Error('Thiếu thời gian giao dịch.');
+
+  // 1. Try standard Cake format: DD/MM/YYYY, HH:mm(:ss)
+  try {
+    const parsed = parseCakeTime(raw);
+    const pad = (n) => String(n).padStart(2, '0');
+    const vn = new Date(parsed.timestamp + 7 * 3600 * 1000);
+    const txTimeStr = `${pad(vn.getUTCDate())}/${pad(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}, ${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}`;
+    return { txTimeStr, txTimestamp: parsed.timestampSec };
+  } catch {}
+
+  // 2. Try DD/MM/YYYY (no time)
+  const dmY = raw.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})$/);
+  if (dmY) {
+    return parseFlexibleTime(`${dmY[1].padStart(2, '0')}/${dmY[2].padStart(2, '0')}/${dmY[3]}, 00:00`);
+  }
+
+  // 3. Try YYYY-MM-DD or YYYY-MM-DDTHH:mm(:ss) or YYYY-MM-DD HH:mm(:ss)
+  const isoMatch = raw.match(/^(\d{4})-(\d{2})-(\d{2})(?:[T\s](\d{2}):(\d{2})(?::(\d{2}))?)?/);
+  if (isoMatch) {
+    const [, y, m, d, hh = '00', mm = '00', ss = '00'] = isoMatch;
+    const ms = Date.parse(`${y}-${m}-${d}T${hh}:${mm}:${ss}+07:00`);
+    if (!Number.isNaN(ms)) {
+      return {
+        txTimeStr: `${d}/${m}/${y}, ${hh}:${mm}`,
+        txTimestamp: Math.floor(ms / 1000),
+      };
+    }
+  }
+
+  const fallbackMs = Date.parse(raw);
+  if (!Number.isNaN(fallbackMs)) {
+    const vn = new Date(fallbackMs + 7 * 3600 * 1000);
+    const pad = (n) => String(n).padStart(2, '0');
+    return {
+      txTimeStr: `${pad(vn.getUTCDate())}/${pad(vn.getUTCMonth() + 1)}/${vn.getUTCFullYear()}, ${pad(vn.getUTCHours())}:${pad(vn.getUTCMinutes())}`,
+      txTimestamp: Math.floor(fallbackMs / 1000),
+    };
+  }
+
+  throw new Error(`Không nhận diện được định dạng thời gian: "${raw}"`);
+}
+
+function splitCsvLines(text) {
+  const rows = [];
+  let row = [];
+  let cell = '';
+  let inQuotes = false;
+  const clean = String(text || '').replace(/^\uFEFF/, '');
+
+  for (let i = 0; i < clean.length; i++) {
+    const ch = clean[i];
+    const next = clean[i + 1];
+    if (inQuotes) {
+      if (ch === '"' && next === '"') {
+        cell += '"';
+        i++;
+      } else if (ch === '"') {
+        inQuotes = false;
+      } else {
+        cell += ch;
+      }
+    } else {
+      if (ch === '"') {
+        inQuotes = true;
+      } else if (ch === ',') {
+        row.push(cell.trim());
+        cell = '';
+      } else if (ch === '\r' && next === '\n') {
+        row.push(cell.trim());
+        rows.push(row);
+        row = [];
+        cell = '';
+        i++;
+      } else if (ch === '\n' || ch === '\r') {
+        row.push(cell.trim());
+        rows.push(row);
+        row = [];
+        cell = '';
+      } else {
+        cell += ch;
+      }
+    }
+  }
+  if (cell.length > 0 || row.length > 0) {
+    row.push(cell.trim());
+    rows.push(row);
+  }
+  return rows.filter((r) => r.some((c) => c !== ''));
+}
+
+export function parseCsvImport(csvText) {
+  const rows = splitCsvLines(csvText);
+  if (rows.length < 2) {
+    throw new Error('File CSV cần có ít nhất 1 dòng tiêu đề và 1 dòng dữ liệu.');
+  }
+
+  const headers = rows[0].map((h) => h.toLowerCase());
+  const findCol = (keywords) => headers.findIndex((h) => keywords.some((k) => h.includes(k)));
+
+  const colTime = findCol(['thời gian', 'thoi gian', 'time', 'date', 'ngày', 'ngay']);
+  const colType = findCol(['loại', 'loai', 'type']);
+  const colAmount = findCol(['số tiền', 'so tien', 'amount', 'tiền', 'tien']);
+  const colDesc = findCol(['đối tác', 'doi tac', 'mô tả', 'mo ta', 'description', 'title']);
+  const colDetail = findCol(['nội dung', 'noi dung', 'detail']);
+  const colNote = findCol(['ghi chú', 'ghi chu', 'note']);
+
+  if (colTime === -1 || colAmount === -1) {
+    throw new Error('CSV thiếu cột bắt buộc ("Thời gian" và "Số tiền").');
+  }
+
+  const items = [];
+  for (let i = 1; i < rows.length; i++) {
+    const r = rows[i];
+    const rawTime = r[colTime] || '';
+    const rawAmt = (r[colAmount] || '').replace(/[^\d-]/g, '');
+    if (!rawTime || !rawAmt) continue;
+
+    const numAmt = Number.parseInt(rawAmt, 10);
+    if (!Number.isFinite(numAmt) || numAmt === 0) continue;
+
+    const rawType = colType >= 0 ? (r[colType] || '').toLowerCase() : '';
+    let txType;
+    if (rawType.includes('thu') || rawType.includes('income') || rawType === '+') {
+      txType = 'income';
+    } else if (rawType.includes('chi') || rawType.includes('expense') || rawType === '-') {
+      txType = 'expense';
+    } else {
+      txType = numAmt < 0 ? 'expense' : 'income';
+    }
+
+    const absAmt = Math.abs(numAmt);
+    const signedAmt = txType === 'expense' ? -absAmt : absAmt;
+    const { txTimeStr, txTimestamp } = parseFlexibleTime(rawTime);
+
+    items.push({
+      txTimeStr,
+      txTimestamp,
+      txType,
+      amount: signedAmt,
+      title: txType === 'income' ? 'Nhận tiền' : 'Chuyển tiền',
+      description: colDesc >= 0 ? (r[colDesc] || '') : '',
+      detail: colDetail >= 0 ? (r[colDetail] || '') : '',
+      note: colNote >= 0 ? (r[colNote] || '') : '',
+      isRefund: false,
+    });
+  }
+
+  return items;
+}

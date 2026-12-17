@@ -1,0 +1,40 @@
+{
+  "name": "cake-statement-monitor",
+  "version": "1.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "wrangler dev",
+    "dev:cron": "wrangler dev --test-scheduled",
+    "deploy": "node scripts/deploy.mjs",
+    "deploy:raw": "wrangler deploy",
+    "db:migrate:local": "wrangler d1 migrations apply DB --local",
+    "db:migrate:remote": "wrangler d1 migrations apply DB --remote",
+    "check": "node scripts/check.mjs",
+    "test": "node --test tests/run_tests.mjs",
+    "start:local": "node --no-warnings server.mjs"
+  },
+  "cloudflare": {
+    "bindings": {
+      "AUTH_SECRET": {
+        "description": "Chuỗi bí mật ký Magic Link & phiên Admin (tạo bằng `openssl rand -hex 32`)."
+      },
+      "ADMIN_PASSWORD": {
+        "description": "Mật khẩu đăng nhập Admin Web Dashboard (tùy chọn; nếu bỏ trống hệ thống tự sinh và lưu trong D1)."
+      }
+    }
+  },
+  "devDependencies": {
+    "wrangler": "^4.0.0"
+  },
+  "description": "Hệ thống theo dõi biến động quỹ chung Cake by VPBank đa người dùng qua Telegram Bot, Webhook & Web Dashboard (Cloudflare Workers + D1 / Docker)",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/trunghieuth10/cake-statement-monitor.git"
+  },
+  "bugs": {
+    "url": "https://github.com/trunghieuth10/cake-statement-monitor/issues"
+  },
+  "homepage": "https://github.com/trunghieuth10/cake-statement-monitor#readme"
+}
