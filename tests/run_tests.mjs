@@ -2792,7 +2792,7 @@ test('72) Bảo mật CSP nonce, loại bỏ hoàn toàn onclick inline, chặn 
 });
 
 
-test('73) Tối ưu Workers Free: cache hot app_settings trong isolate (TTL 45s, tự xóa khi ghi) và giới hạn cron backfill maxPages=4', async () => {
+test('73) Tối ưu Workers Free: cache hot app_settings trong isolate (TTL 45s, tự xóa khi ghi) và giới hạn cron backfill maxPages=2', async () => {
   const fs = await import('node:fs');
   const { getSetting, setSetting, clearHotSettingsCache } = await import('../src/db/queries.js');
 
@@ -2837,7 +2837,7 @@ test('73) Tối ưu Workers Free: cache hot app_settings trong isolate (TTL 45s,
   clearHotSettingsCache();
 
   const scannerSrc = fs.readFileSync(new URL('../src/cron/scanner.js', import.meta.url), 'utf8');
-  assert.ok(scannerSrc.includes('maxPages: 4'), 'Cron backfill phải giới hạn maxPages: 4 cho Workers Free');
+  assert.ok(scannerSrc.includes('maxPages: 2'), 'Cron backfill phải giới hạn maxPages: 2 cho Workers Free');
   assert.ok(scannerSrc.includes('dueGroups.length <= 2 && !hasNewTxAlerts'), 'Chỉ chạy backfill khi tick cron nhẹ');
 });
 

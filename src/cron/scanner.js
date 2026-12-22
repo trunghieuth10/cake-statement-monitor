@@ -18,7 +18,7 @@ import {
 } from '../db/queries.js';
 
 const DEFAULT_MAX_PAGES_INITIAL = 5;
-const DEFAULT_MAX_PAGES_INCREMENTAL = 3;
+const DEFAULT_MAX_PAGES_INCREMENTAL = 2;
 const MAX_FEEDS_PER_CRON = 5;
 const MAX_FEEDS_MANUAL_SCAN = 12;
 export const MAX_CONSECUTIVE_SCAN_ERRORS = 3;
@@ -402,7 +402,7 @@ export async function runScheduledScan(env, options = {}) {
       : null;
     if (pendingBackfill) {
       try {
-        await backfillSourceHistory(env, pendingBackfill, { maxPages: 4 });
+        await backfillSourceHistory(env, pendingBackfill, { maxPages: 2 });
       } catch (err) {
         console.error('Background backfill error:', err);
       }

@@ -102,12 +102,32 @@ export function isEncryptedSecret(value) {
   return typeof value === 'string' && value.startsWith(ENC_PREFIX);
 }
 
-async function importSecretAesKey(masterSecret) {
-  const digest = await crypto.subtle.digest(
-    'SHA-256',
-    textEncoder.encode(`cake-monitor-secret-v1:${String(masterSecret || '')}`)
-  );
-  return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+const AES_KEY_CACHE_LIMIT = 8;
+const aesKeyCache = new Map();
+
+function importSecretAesKey(masterSecret) {
+  const cacheKey = String(masterSecret || '');
+  const cached = aesKeyCache.get(cacheKey);
+  if (cached) return cached;
+
+  const keyPromise = (async () => {
+    const digest = await crypto.subtle.digest(
+      'SHA-256',
+      textEncoder.encode(`cake-monitor-secret-v1:${cacheKey}`)
+    );
+    return crypto.subtle.importKey('raw', digest, { name: 'AES-GCM' }, false, ['encrypt', 'decrypt']);
+  })();
+
+  keyPromise.catch(() => {
+    if (aesKeyCache.get(cacheKey) === keyPromise) aesKeyCache.delete(cacheKey);
+  });
+
+  if (aesKeyCache.size >= AES_KEY_CACHE_LIMIT) {
+    const oldestKey = aesKeyCache.keys().next().value;
+    if (oldestKey !== undefined) aesKeyCache.delete(oldestKey);
+  }
+  aesKeyCache.set(cacheKey, keyPromise);
+  return keyPromise;
 }
 
 export async function encryptSecret(plaintext, masterSecret) {

@@ -58,23 +58,38 @@ const FONT_5X7 = {
   m: [0, 0, 26, 21, 21, 21, 17],
 };
 
+const CRC32_TABLE = new Uint32Array(256);
+for (let i = 0; i < 256; i++) {
+  let c = i;
+  for (let j = 0; j < 8; j++) {
+    c = (c >>> 1) ^ (c & 1 ? 0xedb88320 : 0);
+  }
+  CRC32_TABLE[i] = c >>> 0;
+}
+
 function crc32(bytes) {
   let crc = 0xffffffff;
   for (let i = 0; i < bytes.length; i++) {
-    crc ^= bytes[i];
-    for (let j = 0; j < 8; j++) {
-      crc = (crc >>> 1) ^ (crc & 1 ? 0xedb88320 : 0);
-    }
+    crc = (crc >>> 8) ^ CRC32_TABLE[(crc ^ bytes[i]) & 0xff];
   }
   return (crc ^ 0xffffffff) >>> 0;
 }
 
 function adler32(bytes) {
+  const MOD = 65521;
+  const NMAX = 5552;
   let a = 1;
   let b = 0;
-  for (let i = 0; i < bytes.length; i++) {
-    a = (a + bytes[i]) % 65521;
-    b = (b + a) % 65521;
+  let i = 0;
+  const len = bytes.length;
+  while (i < len) {
+    const end = Math.min(len, i + NMAX);
+    while (i < end) {
+      a += bytes[i++];
+      b += a;
+    }
+    a %= MOD;
+    b %= MOD;
   }
   return ((b << 16) | a) >>> 0;
 }

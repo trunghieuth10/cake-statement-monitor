@@ -7,6 +7,7 @@ const INITIAL_DATA_SCRIPT_REGEX =
   /<script\b[^>]*\bid=["']initial-statement-data["'][^>]*>([\s\S]*?)<\/script>/i;
 const CAKE_TIME_REGEX =
   /^(\d{1,2})\/(\d{1,2})\/(\d{4}),?\s+(\d{1,2}):(\d{2})(?::(\d{2}))?$/;
+const textEncoder = new TextEncoder();
 
 const DEFAULT_HEADERS = {
   'User-Agent':
@@ -157,7 +158,7 @@ export async function computeTxHash(encodedId, tx) {
     stableSerialize(tx?.detail),
   ].join('|');
 
-  const bytes = new TextEncoder().encode(payload);
+  const bytes = textEncoder.encode(payload);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   const hashArray = Array.from(new Uint8Array(digest));
   return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
@@ -166,17 +167,34 @@ export async function computeTxHash(encodedId, tx) {
 /**
  * Parse HTML chứa <script id="initial-statement-data">
  */
+function extractInitialStatementJson(html) {
+  let idIdx = html.indexOf('id="initial-statement-data"');
+  if (idIdx === -1) idIdx = html.indexOf("id='initial-statement-data'");
+  if (idIdx !== -1) {
+    const scriptStart = html.lastIndexOf('<script', idIdx);
+    const openEnd = html.indexOf('>', idIdx);
+    if (scriptStart !== -1 && openEnd !== -1 && scriptStart < idIdx) {
+      const closeIdx = html.indexOf('</script>', openEnd + 1);
+      if (closeIdx !== -1) {
+        return html.slice(openEnd + 1, closeIdx);
+      }
+    }
+  }
+  const match = html.match(INITIAL_DATA_SCRIPT_REGEX);
+  return match && match[1] ? match[1] : null;
+}
+
 export function parseInitialStatementHtml(html) {
   if (typeof html !== 'string' || !html) {
     throw new Error('HTML đầu vào không hợp lệ.');
   }
-  const match = html.match(INITIAL_DATA_SCRIPT_REGEX);
-  if (!match || !match[1]) {
+  const rawJson = extractInitialStatementJson(html);
+  if (!rawJson) {
     throw new Error('Không tìm thấy <script id="initial-statement-data"> trong HTML.');
   }
   let parsed;
   try {
-    parsed = JSON.parse(match[1].trim());
+    parsed = JSON.parse(rawJson.trim());
   } catch (err) {
     throw new Error(`Lỗi parse JSON initial-statement-data: ${err.message}`);
   }
