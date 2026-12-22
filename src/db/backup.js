@@ -145,8 +145,9 @@ export async function createFullBackup(db, password = '') {
     selectAllRows(db, 'scan_logs'),
   ]);
 
+  const filteredAppSettings = appSettings.filter((r) => r?.key !== 'admin_initial_password_once');
   const data = {
-    app_settings: appSettings.filter((r) => r?.key !== 'admin_initial_password_once'),
+    app_settings: filteredAppSettings,
     cake_sources: cakeSources,
     transactions,
     bot_users: botUsers,
@@ -159,7 +160,7 @@ export async function createFullBackup(db, password = '') {
   return {
     envelope,
     counts: {
-      app_settings: appSettings.length,
+      app_settings: filteredAppSettings.length,
       cake_sources: cakeSources.length,
       transactions: transactions.length,
       bot_users: botUsers.length,
@@ -238,16 +239,17 @@ export async function restoreFullBackup(db, envelope, password = '') {
     sourceStmts.push(
       db.prepare(`
         INSERT INTO cake_sources (
-          id, job_no, chat_id, chat_type, chat_title, encoded_id, source_url, alias_name,
+          id, job_no, code, chat_id, chat_type, chat_title, encoded_id, source_url, alias_name,
           owner_name, account_id, balance, total_income, total_expense,
           notify_type, min_amount, notify_enabled, scan_interval_minutes, notify_chat_ids,
           is_active, is_initial_sync, backfill_cursor, backfill_done,
           last_scan_at, last_error, consecutive_errors, webhook_url, webhook_headers,
-          created_at, updated_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+          last_webhook_status, created_at, updated_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
       `).bind(
         Number(r.id),
         jobNo,
+        r.code ?? null,
         cid,
         String(r.chat_type || 'private'),
         r.chat_title ?? null,
@@ -273,6 +275,7 @@ export async function restoreFullBackup(db, envelope, password = '') {
         Number(r.consecutive_errors || 0),
         r.webhook_url ?? null,
         r.webhook_headers ?? null,
+        r.last_webhook_status ?? null,
         Number(r.created_at || nowSec),
         Number(r.updated_at || nowSec)
       )

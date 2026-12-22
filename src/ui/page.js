@@ -1097,7 +1097,7 @@ export function renderAppHtml(initialContext = {}) {
         </label>
         <div class="flex gap-2 pt-1">
           <button type="submit" id="btn-save-edit-fund" class="flex-1 py-2.5 px-4 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold">Lưu thay đổi</button>
-          <button type="button" id="btn-cancel-edit-modal" class="px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-medium text-slate-600 hover:bg-slate-50">Hủy</button>
+          <button type="button" id="btn-cancel-edit-source-modal" class="px-4 py-2.5 rounded-xl border border-slate-200 text-sm font-medium text-slate-600 hover:bg-slate-50">Hủy</button>
         </div>
       </form>
     </div>
@@ -2180,11 +2180,12 @@ export function renderAppHtml(initialContext = {}) {
       document.getElementById('edit-fund-name').value = s.alias_name || '';
       const errAlert = document.getElementById('edit-fund-error-alert');
       const errCnt = Number(s.consecutive_errors || 0);
-      if (errCnt >= 3) {
-        errAlert.innerHTML = '<strong>Job đã tự động dừng (lỗi ' + errCnt + '/3 lần liên tiếp)</strong><div class="mt-0.5">' + esc(s.last_error || 'Không thể truy cập link sao kê.') + '</div><div class="mt-1 font-medium">Vui lòng cập nhật lại Link sao kê Cake mới bên dưới rồi bấm Lưu thay đổi để chạy lại.</div>';
+      const maxErr = Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3));
+      if (errCnt >= maxErr) {
+        errAlert.innerHTML = '<strong>Job đã tự động dừng (lỗi ' + errCnt + '/' + maxErr + ' lần liên tiếp)</strong><div class="mt-0.5">' + esc(s.last_error || 'Không thể truy cập link sao kê.') + '</div><div class="mt-1 font-medium">Vui lòng cập nhật lại Link sao kê Cake mới bên dưới rồi bấm Lưu thay đổi để chạy lại.</div>';
         errAlert.classList.remove('hidden');
       } else if (errCnt > 0 || s.last_error) {
-        errAlert.innerHTML = '<strong>Cảnh báo lỗi quét gần nhất (' + errCnt + '/3):</strong> ' + esc(s.last_error || '');
+        errAlert.innerHTML = '<strong>Cảnh báo lỗi quét gần nhất (' + errCnt + '/' + maxErr + '):</strong> ' + esc(s.last_error || '');
         errAlert.classList.remove('hidden');
       } else {
         errAlert.classList.add('hidden');
@@ -2225,7 +2226,7 @@ export function renderAppHtml(initialContext = {}) {
       document.getElementById('edit-source-modal').classList.add('hidden');
     }
     document.getElementById('btn-close-edit-source').addEventListener('click', closeEditSourceModal);
-    document.getElementById('btn-cancel-edit-modal').addEventListener('click', closeEditSourceModal);
+    document.getElementById('btn-cancel-edit-source-modal').addEventListener('click', closeEditSourceModal);
     document.getElementById('edit-source-modal').addEventListener('click', (e) => {
       if (e.target.id === 'edit-source-modal') closeEditSourceModal();
     });
@@ -2288,7 +2289,8 @@ export function renderAppHtml(initialContext = {}) {
         }
         await api('/api/sources/' + id, { method: 'PATCH', body: JSON.stringify(body) });
         closeEditSourceModal();
-        toast('Đã cập nhật cấu hình quỹ #' + id + '!');
+        const updatedSrc = state.sources.find(x => Number(x.id) === Number(id));
+        toast('Đã cập nhật cấu hình quỹ #' + (updatedSrc?.code || updatedSrc?.job_no || id) + '!');
         await Promise.all([loadSources(), loadDashboard()]);
       } catch (err) {
         toast(err.message, true);
@@ -2353,6 +2355,7 @@ export function renderAppHtml(initialContext = {}) {
       ]);
       if (quotaRes) applyQuotaToUi(quotaRes);
       state.sources = res.items || [];
+      if (res.max_consecutive_scan_errors) state.maxConsecutiveScanErrors = Number(res.max_consecutive_scan_errors);
       document.getElementById('settings-fund-count').textContent = state.sources.length;
 
       const select = document.getElementById('filter-fund');
@@ -2464,10 +2467,10 @@ export function renderAppHtml(initialContext = {}) {
         <div class="border border-slate-200 rounded-xl p-4 flex flex-col gap-3">
           <div class="flex flex-wrap items-center gap-2">
             <span class="font-bold text-slate-900">#\${s.code || s.job_no || s.id} \${esc(s.alias_name || s.encoded_id)}</span>
-            <span class="px-2 py-0.5 rounded-full text-xs \${s.is_active ? 'bg-emerald-50 text-emerald-700' : (Number(s.consecutive_errors || 0) >= 3 ? 'bg-rose-100 text-rose-700 font-semibold' : 'bg-slate-100 text-slate-600')}">
-              \${s.is_active ? 'Đang quét' : (Number(s.consecutive_errors || 0) >= 3 ? 'Đã dừng (Lỗi 3/3)' : 'Tạm dừng')}
+            <span class="px-2 py-0.5 rounded-full text-xs \${s.is_active ? 'bg-emerald-50 text-emerald-700' : (Number(s.consecutive_errors || 0) >= Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3)) ? 'bg-rose-100 text-rose-700 font-semibold' : 'bg-slate-100 text-slate-600')}">
+              \${s.is_active ? 'Đang quét' : (Number(s.consecutive_errors || 0) >= Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3)) ? 'Đã dừng (Lỗi ' + Number(s.consecutive_errors || 0) + '/' + Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3)) + ')' : 'Tạm dừng')}
             </span>
-            \${Number(s.consecutive_errors || 0) > 0 && Number(s.consecutive_errors || 0) < 3 ? \`<span class="px-2 py-0.5 rounded-full text-xs bg-amber-50 text-amber-700">Lỗi \${Number(s.consecutive_errors)}/3</span>\` : ''}
+            \${Number(s.consecutive_errors || 0) > 0 && Number(s.consecutive_errors || 0) < Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3)) ? \`<span class="px-2 py-0.5 rounded-full text-xs bg-amber-50 text-amber-700">Lỗi \${Number(s.consecutive_errors)}/\${Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3))}</span>\` : ''}
             <span class="px-2 py-0.5 rounded-full text-xs \${notifyOn ? 'bg-cake-50 text-cake-700' : 'bg-slate-100 text-slate-500'}">
               \${notifyOn ? 'Báo tin: Bật' : 'Báo tin: Tắt'}
             </span>
@@ -2500,7 +2503,7 @@ export function renderAppHtml(initialContext = {}) {
               <div class="text-slate-500">Gửi thông báo tới:</div>
               <div class="font-medium text-slate-800 mt-0.5">\${notifyTargetHtml}</div>
             </div>
-            \${s.last_error ? \`<div class="sm:col-span-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-rose-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"><div><strong>Lỗi quét (\${Number(s.consecutive_errors || 0)}/3):</strong> \${esc(s.last_error)}</div><button type="button" data-action="source-edit" data-id="\${Number(s.id)}" data-focus="url" class="shrink-0 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold">Cập nhật URL mới</button></div>\` : ''}
+            \${s.last_error ? \`<div class="sm:col-span-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-rose-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"><div><strong>Lỗi quét (\${Number(s.consecutive_errors || 0)}/\${Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3))}):</strong> \${esc(s.last_error)}</div><button type="button" data-action="source-edit" data-id="\${Number(s.id)}" data-focus="url" class="shrink-0 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold">Cập nhật URL mới</button></div>\` : ''}
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button data-action="source-edit" data-id="\${Number(s.id)}" class="px-2.5 py-1.5 rounded-lg border border-cake-200 text-cake-700 bg-cake-50 hover:bg-cake-100 font-medium">Sửa</button>
@@ -2629,7 +2632,7 @@ export function renderAppHtml(initialContext = {}) {
       const tbody = document.getElementById('tx-tbody');
       const mobList = document.getElementById('tx-mobile-list');
       if (!state.transactions.length) {
-        tbody.innerHTML = '<tr><td colspan="8" class="px-4 py-8 text-center text-slate-400">Không có giao dịch nào</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="' + (ROLE === 'viewer' ? '6' : '8') + '" class="px-4 py-8 text-center text-slate-400">Không có giao dịch nào</td></tr>';
         if (mobList) mobList.innerHTML = '<div class="px-4 py-8 text-center text-xs text-slate-400">Không có giao dịch nào</div>';
         return;
       }
@@ -3728,13 +3731,15 @@ export function renderAppHtml(initialContext = {}) {
         loadDashboard();
       });
     });
+    let filterInputTimer = null;
     ['filter-search', 'filter-min-amount', 'filter-max-amount'].forEach(id => {
       document.getElementById(id).addEventListener('input', () => {
         if (id === 'filter-search') document.getElementById('col-filter-search').value = document.getElementById('filter-search').value;
         if (id === 'filter-min-amount') document.getElementById('col-filter-min-amount').value = document.getElementById('filter-min-amount').value;
         updateFilterBadge();
         state.page = 1;
-        loadDashboard();
+        clearTimeout(filterInputTimer);
+        filterInputTimer = setTimeout(() => loadDashboard(), 260);
       });
     });
 
@@ -3936,7 +3941,7 @@ export function renderAppHtml(initialContext = {}) {
             const added = Number(r?.insertedCount || 0);
             totalNew += added;
             const sObj = state.sources.find((s) => Number(s.id) === Number(r?.sourceId));
-            const fLabel = sObj ? ('#' + (sObj.job_no || sObj.id) + ' ' + (sObj.alias_name || sObj.encoded_id)) : ('Quỹ #' + (r?.sourceId || '?'));
+            const fLabel = sObj ? ('#' + (sObj.code || sObj.job_no || sObj.id) + ' ' + (sObj.alias_name || sObj.encoded_id)) : ('Quỹ #' + (r?.sourceId || '?'));
             if (r?.ok === false || r?.error) {
               errFunds++;
               job.items.push({ label: fLabel, status: 'error', detail: String(r?.error || 'Lỗi quét quỹ') });
@@ -4043,9 +4048,10 @@ export function renderAppHtml(initialContext = {}) {
       const matchedSources = [...sourceIds]
         .map((sid) => state.sources.find((s) => Number(s.id) === sid))
         .filter(Boolean);
+      const activeFundFilter = document.getElementById('filter-fund')?.value;
       const sourcesToCheck = matchedSources.length
         ? matchedSources
-        : (state.sourceId ? state.sources.filter((s) => Number(s.id) === Number(state.sourceId)) : state.sources);
+        : (activeFundFilter && activeFundFilter !== 'all' ? state.sources.filter((s) => Number(s.id) === Number(activeFundFilter)) : state.sources);
 
       const hasTele = sourcesToCheck.some(sourceHasTelegram);
       const hasWebhook = sourcesToCheck.some(sourceHasWebhook);
@@ -4270,7 +4276,7 @@ export function renderAppHtml(initialContext = {}) {
       const firstTxObj = state.transactions.find((x) => Number(x.id) === Number(ids[0]));
       const createdJob = enqueueJob({
         title: (isRetry ? 'Thử lại ' : 'Gửi lại ') + total + ' GD (' + channelLabel + ')',
-        sourceId: firstTxObj?.source_id ? Number(firstTxObj.source_id) : (state.sourceId ? Number(state.sourceId) : null),
+        sourceId: firstTxObj?.source_id ? Number(firstTxObj.source_id) : ((document.getElementById('filter-fund')?.value && document.getElementById('filter-fund').value !== 'all') ? Number(document.getElementById('filter-fund').value) : null),
         total,
         detail: 'Chuẩn bị gửi...',
         retryFn: (prevJob) => {
@@ -4365,6 +4371,8 @@ export function renderAppHtml(initialContext = {}) {
             state.selectedTxIds.clear();
             const selectAll = document.getElementById('tx-select-all');
             if (selectAll) selectAll.checked = false;
+            const selectAllMob = document.getElementById('tx-select-all-mobile');
+            if (selectAllMob) selectAllMob.checked = false;
             document.querySelectorAll('.tx-select-cb').forEach((cb) => { cb.checked = false; });
             updateResendButtonLabel();
           }
@@ -5162,7 +5170,7 @@ export function renderAppHtml(initialContext = {}) {
 
     function buildFormalShareAnnouncementClient(item, aliasUrl) {
       const fundName = String(item?.title || 'Quỹ chung').replace(/^Public:\\s*/i, '').trim() || 'Quỹ chung';
-      const brandEl = document.getElementById('app-brand-name');
+      const brandEl = document.getElementById('header-app-title');
       const brandName = (brandEl && brandEl.textContent ? brandEl.textContent.trim() : '') || 'CAKE • Quản lý quỹ chung';
       const lines = [
         '🏛 <b>THÔNG BÁO CÔNG KHAI SAO KÊ QUỸ</b>',

@@ -13,7 +13,7 @@
 - **Cron tự động (`*/2 * * * *`) với tần suất riêng từng quỹ:** Mỗi quỹ cấu hình chu kỳ quét riêng (1–1440 phút). Các quỹ dùng chung `encoded_id` được tự động gom nhóm chỉ gọi Cake 1 lần/lượt để tiết kiệm subrequest Cloudflare Free tier.
 - **Dừng sớm khi gặp giao dịch đã lưu (`stopOnHashes`):**
   - **Quét tăng dần (Cron định kỳ & Quét thủ công):** Nạp sẵn danh sách `tx_hash` gần đây từ D1; luôn tải trang 1 (`initial-statement-data`), nếu gặp bất kỳ giao dịch nào đã tồn tại thì hoàn tất lọc trang đó và **dừng ngay (`stoppedEarly = true`)**, không gọi tiếp `next_page`. Nếu tất cả giao dịch đều mới, lật tối đa **3 trang/lượt** (`DEFAULT_MAX_PAGES_INCREMENTAL = 3`).
-  - **Quét lần đầu (`is_initial_sync = 1`) & Backfill lịch sử:** Quét tối đa **5 trang** (`DEFAULT_MAX_PAGES_INITIAL = 5`); nếu còn `next_page`, hệ thống lưu `backfill_cursor` để các lượt cron sau tự động tải tiếp nền (**10 trang/lượt**, tối đa **25 trang** khi gọi `/backfill`) cho đến khi hoàn tất toàn bộ lịch sử (`backfill_done = 1`).
+  - **Quét lần đầu (`is_initial_sync = 1`) & Backfill lịch sử:** Quét tối đa **5 trang** (`DEFAULT_MAX_PAGES_INITIAL = 5`); nếu còn `next_page`, hệ thống lưu `backfill_cursor` để các lượt cron sau tự động tải tiếp nền (**4 trang/lượt**, tối đa **25 trang** khi gọi `/backfill`) cho đến khi hoàn tất toàn bộ lịch sử (`backfill_done = 1`).
   - **Chống trùng tuyệt đối giữa Import CSV và Quét Live:** Giao dịch được định danh bằng `SHA-256(encoded_id|tx_time_str|amount|title|description|detail)` kết hợp `UNIQUE(source_id, tx_hash)` và tự động chuẩn hóa/sửa hash cũ khi import CSV.
 - **Tự động tạm dừng & cảnh báo khi lỗi liên tiếp (cấu hình được trên Web):** Khi một quỹ quét lỗi liên tiếp đạt ngưỡng (`max_consecutive_scan_errors`, mặc định **3 lần**, cấu hình linh hoạt **1–50 lần** trong tab **Cài đặt**), hệ thống tự động tạm dừng job (`is_active = 0`) và gửi cảnh báo qua Telegram & Webhook kèm nút cập nhật URL mới. Khi cập nhật link mới hợp lệ, bộ đếm lỗi tự reset về `0` và job chạy lại ngay.
 
@@ -98,7 +98,7 @@ docker compose up -d --build
 
 Sau khi container khởi động (mất vài giây), truy cập Web Dashboard tại `http://localhost:8787`:
 - Hệ thống tự động tạo file SQLite tại `/data/cake_monitor.db` (lưu bền vững trong Docker volume `cake_monitor_data`), tự chạy toàn bộ `migrations/*.sql`, và bật bộ quét định kỳ mỗi 60 giây.
-- Mật khẩu Admin khởi tạo sẽ hiển thị **1 lần duy nhất** ngay trên màn hình đăng nhập (trừ khi bạn đặt sẵn biến `ADMIN_PASSWORD`).
+- Mật khẩu Admin khởi tạo tự động được in ra **server log** (không hiển thị trên màn hình đăng nhập vì lý do bảo mật), trừ khi bạn đặt sẵn biến `ADMIN_PASSWORD`.
 - Kiểm tra trạng thái sống của container + SQLite tại endpoint `GET http://localhost:8787/healthz`.
 
 ### 2. Hoặc chạy trực tiếp bằng Node.js 22+ (không cần Docker)
@@ -116,7 +116,7 @@ npm run start:local
 | `DB_PATH` | `/data/cake_monitor.db` | Đường dẫn file SQLite lưu dữ liệu (khi chạy không Docker mặc định `./data/cake_monitor.db`) |
 | `PUBLIC_URL` | *(trống)* | Domain HTTPS công khai khi chạy sau reverse proxy/tunnel (vd: `https://cake.example.com`) — dùng để tạo Magic Link, Link chia sẻ và đăng ký Telegram Webhook |
 | `AUTH_SECRET` | *(tự sinh)* | Chuỗi bí mật ký phiên & mã hóa AES-256-GCM; bỏ trống hệ thống tự sinh và lưu trong SQLite |
-| `ADMIN_PASSWORD` | *(tự sinh)* | Mật khẩu Admin khởi tạo; bỏ trống hệ thống tự sinh và hiện 1 lần trên Web |
+| `ADMIN_PASSWORD` | *(tự sinh)* | Mật khẩu Admin khởi tạo; bỏ trống hệ thống tự sinh và in ra server log |
 | `ENABLE_CRON` | `true` | Đặt `false` để tắt vòng lặp quét tự động định kỳ |
 | `CRON_INTERVAL_SECONDS` | `60` | Chu kỳ kích hoạt bộ quét định kỳ (giây, tối thiểu 15) |
 | `TZ` | `Asia/Ho_Chi_Minh` | Múi giờ hệ thống trong container |

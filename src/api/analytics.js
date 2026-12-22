@@ -317,9 +317,13 @@ export async function handleGetAnalytics(request, env, auth) {
     const isAllChatsViewer = auth?.role === 'viewer' && String(auth?.chat_id) === 'all';
     let balanceSql = 'SELECT COALESCE(SUM(balance), 0) AS current_balance FROM cake_sources WHERE 1 = 1';
     const balanceParams = [];
+    const reqChatId = searchParams.get('chat_id')?.trim();
     if (auth?.role !== 'admin' && !isAllChatsViewer) {
       balanceSql += ' AND chat_id = ?';
       balanceParams.push(String(auth.chat_id));
+    } else if (auth?.role === 'admin' && reqChatId && reqChatId !== 'all') {
+      balanceSql += ' AND chat_id = ?';
+      balanceParams.push(String(reqChatId));
     }
     if (lockedSources) {
       const reqNum = reqSourceId && reqSourceId !== 'all' ? Number(reqSourceId) : null;
@@ -449,6 +453,7 @@ export async function handleExportCsv(request, env, auth) {
     return new Response(csvContent, {
       status: 200,
       headers: {
+        ...ANALYTICS_SECURITY_HEADERS,
         'Content-Type': 'text/csv; charset=utf-8',
         'Content-Disposition': `attachment; filename="${filename}"`,
         'Access-Control-Expose-Headers': 'Content-Disposition',

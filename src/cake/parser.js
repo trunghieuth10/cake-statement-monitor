@@ -135,10 +135,22 @@ function stableSerialize(value) {
 /**
  * Tạo SHA-256 hash duy nhất cho mỗi giao dịch bằng Web Crypto API.
  */
+function normalizeTimeForHash(rawTime) {
+  const s = String(rawTime ?? '').trim().replace(/\s+/g, ' ');
+  if (!s) return '';
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (m) {
+    const [, dd, mm, yyyy, hh = '00', min = '00', ss] = m;
+    const base = `${dd.padStart(2, '0')}/${mm.padStart(2, '0')}/${yyyy}, ${hh.padStart(2, '0')}:${min}`;
+    return ss !== undefined ? `${base}:${ss}` : base;
+  }
+  return s;
+}
+
 export async function computeTxHash(encodedId, tx) {
   const payload = [
     encodedId,
-    String(tx?.time ?? '').trim(),
+    normalizeTimeForHash(tx?.time),
     String(Number(tx?.amount ?? 0)),
     String(tx?.title ?? '').trim().replace(/\s+/g, ' '),
     String(tx?.description ?? '').trim().replace(/\s+/g, ' '),
@@ -515,7 +527,15 @@ export function parseCsvImport(csvText) {
   for (let i = 1; i < rows.length; i++) {
     const r = rows[i];
     const rawTime = r[colTime] || '';
-    const rawAmt = (r[colAmount] || '').replace(/[^\d-]/g, '');
+    let amtClean = String(r[colAmount] || '').trim().replace(/[^\d.,-]/g, '');
+    if (/\.\d{1,2}$/.test(amtClean) && amtClean.includes(',')) {
+      amtClean = amtClean.replace(/,/g, '').replace(/\.\d{1,2}$/, '');
+    } else if (/,\d{1,2}$/.test(amtClean) && amtClean.includes('.')) {
+      amtClean = amtClean.replace(/\./g, '').replace(/,\d{1,2}$/, '');
+    } else if (/\.\d{1,2}$/.test(amtClean) && !/^\d{1,3}\.\d{3}$/.test(amtClean)) {
+      amtClean = amtClean.replace(/\.\d{1,2}$/, '');
+    }
+    const rawAmt = amtClean.replace(/[^\d-]/g, '');
     if (!rawTime || !rawAmt) continue;
 
     const numAmt = Number.parseInt(rawAmt, 10);

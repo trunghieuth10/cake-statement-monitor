@@ -511,9 +511,10 @@ export async function sendWebhookNotification(source, event, masterSecret = null
 
   const payloadObj = buildWebhookPayload(source, event);
   const body = JSON.stringify(payloadObj);
+  const txHashForEvent = event?.transaction?.txHash || event?.tx?.tx_hash || '';
   const eventId = String(
     event?.eventId ||
-    (event?.tx?.tx_hash ? `tx:${source?.id || 0}:${event.tx.tx_hash}` : '') ||
+    (txHashForEvent ? `tx:${source?.id || 0}:${txHashForEvent}` : '') ||
     (typeof crypto !== 'undefined' && typeof crypto.randomUUID === 'function' ? crypto.randomUUID() : `evt:${Date.now()}`)
   );
   const timestampSec = String(Math.floor(Date.now() / 1000));
@@ -810,7 +811,7 @@ function buildLookupOpts(ref, forceById = false) {
   return (forceById && isNumericRef(clean)) ? { byId: true } : undefined;
 }
 
-function formatSourceCard(src) {
+function formatSourceCard(src, maxErrors = 3) {
   const statusIcon = src.is_active ? '▶️ Đang quét' : '⏸ Tạm dừng';
   const notifyEnabled = Number(src.notify_enabled ?? 1) !== 0;
   const intervalMin = Math.max(1, Number(src.scan_interval_minutes || 5));
@@ -827,7 +828,7 @@ function formatSourceCard(src) {
     `• Lọc thông báo: <b>${notifyLabel}</b> | Ngưỡng ≥ <code>${escapeHtml(formatVND(src.min_amount ?? 0))}</code>`,
     `• Lịch sử: ${historyLabel} (${src.tx_count ?? 0} GD)`,
     ...(Number(src.consecutive_errors || 0) > 0 || src.last_error
-      ? [`• ⚠️ Lỗi gần nhất (${Number(src.consecutive_errors || 0)}/3): <code>${escapeHtml(src.last_error || 'Lỗi quét')}</code>`]
+      ? [`• ⚠️ Lỗi gần nhất (${Number(src.consecutive_errors || 0)}/${Math.max(1, Number(src.max_consecutive_scan_errors || maxErrors || 3))}): <code>${escapeHtml(src.last_error || 'Lỗi quét')}</code>`]
       : []),
   ].join('\n');
 
@@ -1566,12 +1567,24 @@ async function handleShareCommand(request, env, chatId, fromUser, rawArg, deps, 
   }
   const parts = trimmed.split(/\s+/);
   let scope = 'all';
+  let hasExplicitScope = false;
   let ttlKey = '7d';
+  const unknownTokens = [];
   for (const p of parts) {
     const low = p.toLowerCase();
     if (SHARE_TTL_MAP[low]) ttlKey = low;
-    else if (low === 'all' || low === 'tatca') scope = 'all';
-    else if (/^#?\d+$/.test(low)) scope = low.replace('#', '');
+    else if (low === 'all' || low === 'tatca') { scope = 'all'; hasExplicitScope = true; }
+    else if (/^#?\d+$/.test(low)) { scope = low.replace('#', ''); hasExplicitScope = true; }
+    else if (/^#?[a-z0-9]{6}$/.test(low)) { scope = low.replace('#', ''); hasExplicitScope = true; }
+    else unknownTokens.push(p);
+  }
+  if (!hasExplicitScope && unknownTokens.length > 0) {
+    await sendMessage(
+      env,
+      chatId,
+      `❌ Không nhận diện được quỹ <code>${escapeHtml(unknownTokens.join(' '))}</code>.\n• Cú pháp: <code>/share [all|mã_quỹ] [1h|1d|7d|30d|vv]</code>`,
+    );
+    return;
   }
   await handleShareCreate(request, env, chatId, fromUser, scope, ttlKey, deps, null, chatObj);
 }

@@ -391,6 +391,7 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
   const g = preview.groupInfo || {};
 
   const masterSecret = await getOrInitAuthSecret(env);
+  const internalBindings = meta.webhookUrl !== undefined ? await getInternalWebhookBindings(env.DB, env) : [];
   const normWhHeaders = meta.webhookHeaders !== undefined ? normalizeWebhookHeaders(meta.webhookHeaders) : undefined;
   const encWhHeaders = normWhHeaders ? await encryptSecret(normWhHeaders, masterSecret) : normWhHeaders;
   const source = await upsertCakeSource(env.DB, {
@@ -412,6 +413,7 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
     notifyChatIds: meta.notifyChatIds,
     webhookUrl: meta.webhookUrl,
     webhookHeaders: encWhHeaders,
+    allowedInternalHosts: internalBindings,
   });
 
   await scanSingleSource(env, source, {
@@ -1348,8 +1350,8 @@ export default {
             createdFrom: webCreatedFrom,
           });
           return json({ ok: true, share_id: created.share_id, share_url: created.share_url, ttl_seconds: ttlSeconds, expires_label: expiresLabel });
-        } catch {
-          return json({ error: 'Không thể tạo liên kết chia sẻ.' }, 400);
+        } catch (err) {
+          return json({ error: err?.message || 'Không thể tạo liên kết chia sẻ.' }, 400);
         }
       }
 
@@ -2242,22 +2244,19 @@ export default {
           return json({ items: safeItems });
         }
 
-        const rawItems = isAdmin
-          ? await getAllSources(env.DB)
-          : await getSourcesByChat(env.DB, auth.chat_id);
-        if (isViewer) {
-          const safeItems = rawItems.map((s) => ({
-            ...s,
-            source_url: null,
-            webhook_url: null,
-            webhook_headers: null,
-            last_webhook_status: null,
-          }));
-          return json({ items: safeItems });
-        }
-        const masterSec = await getOrInitAuthSecret(env);
-        const items = await Promise.all(rawItems.map((s) => decryptSourceWebhookHeaders(s, masterSec)));
-        return json({ items });
+        const [rawItems, masterSec, scanPolicy] = await Promise.all([
+          isAdmin ? getAllSources(env.DB) : getSourcesByChat(env.DB, auth.chat_id),
+          getOrInitAuthSecret(env),
+          getScanPolicy(env.DB).catch(() => ({ maxConsecutiveErrors: 3 })),
+        ]);
+        const maxConsecutiveErrors = Math.max(1, Number(scanPolicy?.maxConsecutiveErrors || 3));
+        const items = await Promise.all(
+          rawItems.map(async (s) => ({
+            ...(await decryptSourceWebhookHeaders(s, masterSec)),
+            max_consecutive_scan_errors: maxConsecutiveErrors,
+          }))
+        );
+        return json({ items, max_consecutive_scan_errors: maxConsecutiveErrors });
       }
 
       if (isViewer && !['/api/transactions', '/api/analytics', '/api/export/csv'].includes(pathname)) {
@@ -2317,7 +2316,8 @@ export default {
             webhookHeaders: body.webhook_headers,
             sendInitialSummary: false,
           });
-          return json({ ok: true, source }, 201);
+          const safeSource = await decryptSourceWebhookHeaders(source, await getOrInitAuthSecret(env));
+          return json({ ok: true, source: safeSource }, 201);
         } catch (err) {
           return json({ error: err.message }, 400);
         }
@@ -2394,13 +2394,16 @@ export default {
           } catch (err) {
             return json({ error: err.message }, 400);
           }
-          return updated ? json({ ok: true, source: updated }) : json({ error: 'Not found' }, 404);
+          if (!updated) return json({ error: 'Not found' }, 404);
+          const safeUpdated = await decryptSourceWebhookHeaders(updated, await getOrInitAuthSecret(env));
+          return json({ ok: true, source: safeUpdated });
         }
         if (request.method === 'DELETE') {
-          if (isAdmin) {
-            await deleteCakeSourceAdmin(env.DB, sourceId);
-          } else {
-            await deleteCakeSource(env.DB, sourceId, auth.chat_id);
+          const delRes = isAdmin
+            ? await deleteCakeSourceAdmin(env.DB, sourceId)
+            : await deleteCakeSource(env.DB, sourceId, auth.chat_id);
+          if (Number(delRes?.meta?.changes ?? 1) === 0) {
+            return json({ error: 'Not found' }, 404);
           }
           return json({ ok: true });
         }
@@ -2547,9 +2550,10 @@ export default {
           }
           const wantTele = channel === 'all' || channel === 'telegram';
           const wantWebhook = channel === 'all' || channel === 'webhook';
-          const [teleAdmins, masterSecResend] = await Promise.all([
+          const [teleAdmins, masterSecResend, internalBindingsResend] = await Promise.all([
             wantTele ? getTelegramAdminUsers(env.DB) : Promise.resolve([]),
             wantWebhook ? getOrInitAuthSecret(env) : Promise.resolve(null),
+            wantWebhook ? getInternalWebhookBindings(env.DB, env) : Promise.resolve([]),
           ]);
 
           const sourceCache = new Map();
@@ -2652,7 +2656,7 @@ export default {
                       type: 'new_transaction',
                       source: src,
                       transaction: txPayload,
-                    }, masterSecResend, { env });
+                    }, masterSecResend, { env, internalBindings: internalBindingsResend });
                     await insertWebhookLog(env.DB, {
                       sourceId: src.id,
                       ok: Boolean(whRes?.ok),

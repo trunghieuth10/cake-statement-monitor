@@ -250,35 +250,57 @@ export async function backfillSourceHistory(env, source, { maxPages = 25 } = {})
     };
   }
 
+  const startMs = Date.now();
   const startCursor = source.backfill_cursor || null;
-  const statement = await fetchCakeStatement(source.encoded_id, {
-    maxPages,
-    startCursor,
-  });
+  try {
+    const statement = await fetchCakeStatement(source.encoded_id, {
+      maxPages,
+      startCursor,
+    });
 
-  const newlyInserted = await insertTransactionsBatch(
-    env.DB,
-    source.id,
-    source.chat_id,
-    statement.transactions,
-    true
-  );
+    const newlyInserted = await insertTransactionsBatch(
+      env.DB,
+      source.id,
+      source.chat_id,
+      statement.transactions,
+      true
+    );
 
-  const backfillDone = !statement.nextCursor;
-  await updateSourceBackfillState(env.DB, source.id, {
-    backfillCursor: statement.nextCursor,
-    backfillDone,
-  });
+    const backfillDone = !statement.nextCursor;
+    await updateSourceBackfillState(env.DB, source.id, {
+      backfillCursor: statement.nextCursor,
+      backfillDone,
+    });
 
-  return {
-    ok: true,
-    sourceId: source.id,
-    pagesFetched: statement.pagesFetched,
-    fetchedCount: statement.transactions.length,
-    insertedCount: newlyInserted.length,
-    hasMore: !backfillDone,
-    backfillDone,
-  };
+    await insertScanLog(env.DB, {
+      sourceId: source.id,
+      status: 'success',
+      newTxCount: newlyInserted.length,
+      durationMs: Date.now() - startMs,
+      errorMessage: null,
+      logType: 'scan',
+    }).catch(() => {});
+
+    return {
+      ok: true,
+      sourceId: source.id,
+      pagesFetched: statement.pagesFetched,
+      fetchedCount: statement.transactions.length,
+      insertedCount: newlyInserted.length,
+      hasMore: !backfillDone,
+      backfillDone,
+    };
+  } catch (err) {
+    await insertScanLog(env.DB, {
+      sourceId: source.id,
+      status: 'error',
+      newTxCount: 0,
+      durationMs: Date.now() - startMs,
+      errorMessage: `Backfill lỗi: ${err?.message || String(err)}`,
+      logType: 'scan',
+    }).catch(() => {});
+    throw err;
+  }
 }
 
 export async function runScheduledScan(env, options = {}) {

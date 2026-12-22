@@ -10,7 +10,7 @@
  * - DB_PATH              : Đường dẫn file SQLite (mặc định: ./data/cake_monitor.db)
  * - PUBLIC_URL           : URL công khai khi chạy sau reverse proxy/tunnel (vd: https://cake.example.com)
  * - AUTH_SECRET          : Chuỗi bí mật ký phiên (bỏ trống sẽ tự sinh & lưu trong SQLite)
- * - ADMIN_PASSWORD       : Mật khẩu Admin khởi tạo (bỏ trống sẽ tự sinh & hiện 1 lần trên Web)
+ * - ADMIN_PASSWORD       : Mật khẩu Admin khởi tạo (bỏ trống sẽ tự sinh & in ra server log)
  * - ENABLE_CRON          : Bật/tắt bộ quét định kỳ (mặc định: true; đặt "false" hoặc "0" để tắt)
  * - CRON_INTERVAL_SECONDS: Chu kỳ kích hoạt scheduled() tính bằng giây (mặc định: 60)
  */

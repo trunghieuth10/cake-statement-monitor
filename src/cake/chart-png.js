@@ -310,7 +310,7 @@ export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
     const nearLast = items.length - 1 - idx < labelStep && !isLast;
     if ((idx % labelStep === 0 && !nearLast) || isLast) {
       const shortLabel = formatChartXLabel(d);
-      const labelWidth = shortLabel.length * 7;
+      const labelWidth = shortLabel.length * 9;
       drawText(rgb, width, height, shortLabel, Math.round(centerX - labelWidth / 2), plotY + plotH + 14, INK_MUTED, 1.5);
     }
   });
