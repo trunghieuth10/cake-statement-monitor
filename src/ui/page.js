@@ -162,7 +162,7 @@ export function renderAppHtml(initialContext = {}) {
             Cài đặt
           </button>
           <button type="button" data-tab="admin-logs" class="hidden tab-btn admin-only-tab whitespace-nowrap py-3 px-1 border-b-2 font-medium text-sm border-transparent text-slate-500 hover:text-slate-700">
-            Nhật ký
+            Logs
           </button>
         </nav>
       </div>
