@@ -266,7 +266,13 @@ export async function startServer() {
 
   fs.mkdirSync(path.dirname(dbPath), { recursive: true });
   const sqliteDb = new DatabaseSync(dbPath);
-  sqliteDb.exec('PRAGMA journal_mode = WAL;');
+  const desiredJournalMode = String(process.env.SQLITE_JOURNAL_MODE || 'WAL').trim().toUpperCase();
+  try {
+    sqliteDb.exec(`PRAGMA journal_mode = ${desiredJournalMode === 'DELETE' || desiredJournalMode === 'TRUNCATE' || desiredJournalMode === 'OFF' ? desiredJournalMode : 'WAL'};`);
+  } catch (err) {
+    console.warn(`[cake-monitor] Không thể bật SQLite journal_mode=${desiredJournalMode} (${err?.message || err}), tự động chuyển sang DELETE.`);
+    sqliteDb.exec('PRAGMA journal_mode = DELETE;');
+  }
   sqliteDb.exec('PRAGMA foreign_keys = ON;');
   sqliteDb.exec('PRAGMA busy_timeout = 5000;');
 

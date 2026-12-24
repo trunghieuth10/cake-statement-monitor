@@ -2,6 +2,7 @@
 // Full D1 Backup & Restore with optional AES-256-GCM + PBKDF2-SHA256 password encryption (Web Crypto API)
 
 import { clearHotSettingsCache } from './queries.js';
+import { computeTxHash } from '../cake/parser.js';
 
 const BACKUP_FORMAT = 'cake-monitor-backup';
 const BACKUP_VERSION = 2;
@@ -135,6 +136,7 @@ export async function createFullBackup(db, password = '') {
     shareLinks,
     adminPasskeys,
     scanLogs,
+    userSessions,
   ] = await Promise.all([
     selectAllRows(db, 'app_settings'),
     selectAllRows(db, 'cake_sources'),
@@ -143,6 +145,7 @@ export async function createFullBackup(db, password = '') {
     selectAllRows(db, 'share_links'),
     selectAllRows(db, 'admin_passkeys'),
     selectAllRows(db, 'scan_logs'),
+    selectAllRows(db, 'user_sessions'),
   ]);
 
   const filteredAppSettings = appSettings.filter((r) => r?.key !== 'admin_initial_password_once');
@@ -154,6 +157,7 @@ export async function createFullBackup(db, password = '') {
     share_links: shareLinks,
     admin_passkeys: adminPasskeys,
     scan_logs: scanLogs,
+    user_sessions: userSessions,
   };
 
   const envelope = await encryptBackupPayload(data, password);
@@ -167,6 +171,7 @@ export async function createFullBackup(db, password = '') {
       share_links: shareLinks.length,
       admin_passkeys: adminPasskeys.length,
       scan_logs: scanLogs.length,
+      user_sessions: userSessions.length,
     },
   };
 }
@@ -182,9 +187,13 @@ export async function restoreFullBackup(db, envelope, password = '') {
   const adminPasskeys = Array.isArray(data.admin_passkeys) ? data.admin_passkeys : [];
   const scanLogs = Array.isArray(data.scan_logs) ? data.scan_logs : [];
 
+  const hasBackupUserSessions = Array.isArray(data.user_sessions);
+  const userSessions = hasBackupUserSessions ? data.user_sessions : [];
+
   const totalRows =
     appSettings.length + cakeSources.length + transactions.length +
-    botUsers.length + shareLinks.length + adminPasskeys.length + scanLogs.length;
+    botUsers.length + shareLinks.length + adminPasskeys.length +
+    scanLogs.length + userSessions.length;
   if (totalRows > MAX_RESTORE_TOTAL_ROWS) {
     throw new Error(`Bản sao lưu vượt quá giới hạn tối đa ${MAX_RESTORE_TOTAL_ROWS} bản ghi mỗi lần phục hồi.`);
   }
@@ -202,6 +211,9 @@ export async function restoreFullBackup(db, envelope, password = '') {
     db.prepare(`DELETE FROM admin_passkeys`),
     db.prepare(`DELETE FROM app_settings`),
   ];
+  if (hasBackupUserSessions) {
+    deleteStmts.push(db.prepare(`DELETE FROM user_sessions`));
+  }
 
   const nowSec = Math.floor(Date.now() / 1000);
 
@@ -223,6 +235,7 @@ export async function restoreFullBackup(db, envelope, password = '') {
 
   // 2. cake_sources (assign compact job_no per chat_id if missing)
   const usedByChat = new Map();
+  const encodedIdBySourceId = new Map();
   const sourceStmts = [];
   for (const r of cakeSources) {
     if (!r?.encoded_id || !r?.chat_id) continue;
@@ -235,6 +248,7 @@ export async function restoreFullBackup(db, envelope, password = '') {
       while (used.has(jobNo)) jobNo++;
     }
     used.add(jobNo);
+    encodedIdBySourceId.set(Number(r.id), String(r.encoded_id));
 
     sourceStmts.push(
       db.prepare(`
@@ -282,10 +296,42 @@ export async function restoreFullBackup(db, envelope, password = '') {
     );
   }
 
-  // 3. transactions
-  const txStmts = [];
+  // 3. transactions (re-hash to canonical tx_hash & deduplicate legacy hash mismatches)
+  const dedupedTxMap = new Map();
+  let dedupedTransactionsCount = 0;
   for (const r of transactions) {
     if (!r?.source_id || !r?.tx_hash) continue;
+    const sourceId = Number(r.source_id);
+    const encId = encodedIdBySourceId.get(sourceId) || String(sourceId);
+    let canonicalHash = String(r.tx_hash);
+    if (r.tx_time_str) {
+      canonicalHash = await computeTxHash(encId, {
+        time: r.tx_time_str,
+        amount: Number(r.amount || 0),
+        title: r.title ?? '',
+        description: r.description ?? '',
+        detail: r.detail ?? '',
+      });
+    }
+    const key = `${sourceId}:${canonicalHash}`;
+    const existing = dedupedTxMap.get(key);
+    if (!existing) {
+      dedupedTxMap.set(key, { row: r, txHash: canonicalHash });
+    } else {
+      dedupedTransactionsCount += 1;
+      const existingHasNote = Boolean(String(existing.row?.note || '').trim());
+      const currentHasNote = Boolean(String(r?.note || '').trim());
+      const preferCurrent =
+        (!existingHasNote && currentHasNote) ||
+        (existingHasNote === currentHasNote && Number(r.id || 0) < Number(existing.row.id || 0));
+      if (preferCurrent) {
+        dedupedTxMap.set(key, { row: r, txHash: canonicalHash });
+      }
+    }
+  }
+
+  const txStmts = [];
+  for (const { row: r, txHash } of dedupedTxMap.values()) {
     txStmts.push(
       db.prepare(`
         INSERT OR IGNORE INTO transactions (
@@ -296,7 +342,7 @@ export async function restoreFullBackup(db, envelope, password = '') {
         Number(r.id),
         Number(r.source_id),
         String(r.chat_id || ''),
-        String(r.tx_hash),
+        txHash,
         String(r.title || 'Giao dịch'),
         r.description ?? null,
         r.detail ?? null,
@@ -412,6 +458,35 @@ export async function restoreFullBackup(db, envelope, password = '') {
       )
     );
   }
+
+  // 8. user_sessions (optional for backwards compatibility with older backups)
+  const sessionStmts = [];
+  if (hasBackupUserSessions) {
+    for (const r of userSessions) {
+      if (!r?.jti || !r?.role || !r?.chat_id) continue;
+      sessionStmts.push(
+        db.prepare(`
+          INSERT OR REPLACE INTO user_sessions (
+            jti, role, chat_id, auth_method, device_label, user_agent,
+            ip_address, last_activity_at, expires_at, revoked, created_at
+          ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+        `).bind(
+          String(r.jti),
+          String(r.role),
+          String(r.chat_id),
+          String(r.auth_method || 'password'),
+          r.device_label ?? null,
+          r.user_agent ?? null,
+          r.ip_address ?? null,
+          Number(r.last_activity_at || nowSec),
+          Number(r.expires_at || nowSec),
+          Number(r.revoked || 0),
+          Number(r.created_at || nowSec)
+        )
+      );
+    }
+  }
+
   const allStatements = [
     ...deleteStmts,
     ...settingStmts,
@@ -421,18 +496,22 @@ export async function restoreFullBackup(db, envelope, password = '') {
     ...shareStmts,
     ...pkStmts,
     ...logStmts,
+    ...sessionStmts,
   ];
   await db.batch(allStatements);
+  clearHotSettingsCache();
 
   return {
     counts: {
       app_settings: settingStmts.length,
       cake_sources: sourceStmts.length,
       transactions: txStmts.length,
+      deduped_transactions: dedupedTransactionsCount,
       bot_users: userStmts.length,
       share_links: shareStmts.length,
       admin_passkeys: pkStmts.length,
       scan_logs: logStmts.length,
+      user_sessions: sessionStmts.length,
     },
   };
 }

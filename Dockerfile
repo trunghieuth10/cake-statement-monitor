@@ -1,7 +1,8 @@
-# Cake Statement Monitor — Docker Image (Node.js 22 Alpine + built-in node:sqlite)
+# Cake Statement Monitor — Docker Image (Node.js 22 Slim + built-in node:sqlite)
+# Dùng Debian slim (glibc) để tránh lỗi SQLite ERR_SQLITE_ERROR 778 trên kernel cũ như CentOS 7.
 # Giữ nguyên 100% mã nguồn Cloudflare Worker trong src/, không cần cài đặt thêm npm runtime dependency.
 
-FROM node:22-alpine
+FROM node:22-slim
 
 WORKDIR /app
 

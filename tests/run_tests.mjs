@@ -3390,3 +3390,73 @@ test('82) fetchCakeStatement fallback trang 1 từ HTML sang Gateway JSON (offse
   }
 });
 
+test('83) Backup/Restore bao gồm user_sessions, tính lại tx_hash chuẩn và khử trùng giao dịch (ưu tiên giữ bản có note)', async () => {
+  const { createFullBackup, restoreFullBackup, encryptBackupPayload } = await import('../src/db/backup.js');
+  const { computeTxHash } = await import('../src/cake/parser.js');
+
+  const fakeTables = {
+    app_settings: [{ key: 'app_name', value: 'Test', updated_at: 100 }],
+    cake_sources: [{ id: 1, chat_id: '123', encoded_id: 'EncTestFund_123456', job_no: 1 }],
+    transactions: [
+      { id: 10, source_id: 1, chat_id: '123', tx_hash: 'legacy_hash_a', title: 'Nhận tiền', description: 'NGUYEN  A', detail: 'CK', amount: 50000, tx_type: 'income', tx_time_str: '1/2/2026, 9:05', tx_timestamp: 1000, note: '' },
+      { id: 11, source_id: 1, chat_id: '123', tx_hash: 'new_hash_b', title: 'Nhận tiền', description: 'NGUYEN A', detail: 'CK', amount: 50000, tx_type: 'income', tx_time_str: '01/02/2026, 09:05', tx_timestamp: 1000, note: 'Đã kiểm' },
+    ],
+    bot_users: [],
+    share_links: [],
+    admin_passkeys: [],
+    scan_logs: [],
+    user_sessions: [{ jti: 'jti-1', role: 'admin', chat_id: 'admin', last_activity_at: 100, expires_at: 999999 }],
+  };
+
+  let capturedBatch = [];
+  const mockDb = {
+    prepare: (sql) => ({
+      sql,
+      async all() {
+        const m = sql.match(/FROM\s+(\w+)/i);
+        return { results: m ? (fakeTables[m[1]] || []) : [] };
+      },
+      async first() {
+        return { value: 'existing-secret' };
+      },
+      bind: (...args) => ({ sql, args }),
+    }),
+    async batch(stmts) {
+      capturedBatch = stmts;
+      return [];
+    },
+  };
+
+  const { envelope, counts: backupCounts } = await createFullBackup(mockDb, '');
+  assert.equal(backupCounts.user_sessions, 1, 'createFullBackup phải sao lưu bảng user_sessions');
+  assert.equal(envelope.data.user_sessions.length, 1);
+
+  const { counts: restoreCounts } = await restoreFullBackup(mockDb, envelope, '');
+  assert.equal(restoreCounts.transactions, 1, 'Phải khử trùng 2 giao dịch cùng nội dung về 1');
+  assert.equal(restoreCounts.deduped_transactions, 1, 'Phải báo đúng số giao dịch đã khử trùng');
+  assert.equal(restoreCounts.user_sessions, 1, 'Phải phục hồi user_sessions');
+
+  const txInsert = capturedBatch.find((s) => s.sql && s.sql.includes('INSERT OR IGNORE INTO transactions'));
+  assert.ok(txInsert, 'Phải có câu INSERT transactions');
+  const expectedHash = await computeTxHash('EncTestFund_123456', {
+    time: '01/02/2026, 09:05',
+    amount: 50000,
+    title: 'Nhận tiền',
+    description: 'NGUYEN A',
+    detail: 'CK',
+  });
+  assert.equal(txInsert.args[3], expectedHash, 'tx_hash phải được chuẩn hóa theo computeTxHash mới');
+  assert.equal(txInsert.args[13], 'Đã kiểm', 'Phải ưu tiên giữ lại giao dịch có ghi chú (note)');
+
+  const sessionInsert = capturedBatch.find((s) => s.sql && s.sql.includes('INSERT OR REPLACE INTO user_sessions'));
+  assert.ok(sessionInsert, 'Phải có câu INSERT user_sessions');
+
+  // Backward-compatible restore: backup cũ không có user_sessions không được xóa bảng user_sessions
+  const legacyEnv = await encryptBackupPayload({ ...envelope.data, user_sessions: undefined }, '');
+  delete legacyEnv.data.user_sessions;
+  await restoreFullBackup(mockDb, legacyEnv, '');
+  const sessionDelete = capturedBatch.find((s) => s.sql && s.sql.includes('DELETE FROM user_sessions'));
+  assert.equal(sessionDelete, undefined, 'Backup cũ không có user_sessions không được xóa phiên hiện tại');
+});
+
+
