@@ -184,13 +184,31 @@ function extractInitialStatementJson(html) {
   return match && match[1] ? match[1] : null;
 }
 
-export function parseInitialStatementHtml(html) {
+function describeResponseDiagnostic(body, { status = null, contentType = '' } = {}) {
+  const parts = [];
+  if (status !== null && status !== undefined) parts.push(`HTTP ${status}`);
+  const ct = String(contentType || '').split(';')[0].trim();
+  if (ct) parts.push(ct);
+  const len = typeof body === 'string' ? body.length : 0;
+  parts.push(`${len}B`);
+  if (typeof body === 'string' && body) {
+    const titleMatch = body.match(/<title[^>]*>([\s\S]*?)<\/title>/i);
+    if (titleMatch && titleMatch[1]) {
+      const title = titleMatch[1].replace(/\s+/g, ' ').trim().slice(0, 80);
+      if (title) parts.push(`title="${title}"`);
+    }
+  }
+  return parts.join(', ');
+}
+
+export function parseInitialStatementHtml(html, meta = {}) {
   if (typeof html !== 'string' || !html) {
     throw new Error('HTML đầu vào không hợp lệ.');
   }
   const rawJson = extractInitialStatementJson(html);
   if (!rawJson) {
-    throw new Error('Không tìm thấy <script id="initial-statement-data"> trong HTML.');
+    const diag = describeResponseDiagnostic(html, meta);
+    throw new Error(`Không tìm thấy <script id="initial-statement-data"> trong HTML (${diag}).`);
   }
   let parsed;
   try {
@@ -278,14 +296,20 @@ async function fetchInitialHtmlPage(encodedId, timeoutMs) {
     throw err;
   }
   if (!res.ok) {
-    throw makeHttpError(`Cake HTML HTTP ${res.status} khi tải statement.`, res.status);
+    const err = makeHttpError(`Cake HTML HTTP ${res.status} khi tải statement.`, res.status);
+    if (res.status === 403) {
+      err.fallbackToGateway = true;
+    }
+    throw err;
   }
 
+  const contentType = res.headers?.get?.('content-type') || '';
   const html = await res.text();
   try {
-    return parseInitialStatementHtml(html);
+    return parseInitialStatementHtml(html, { status: res.status, contentType });
   } catch (err) {
     err.nonRetryable = true;
+    err.fallbackToGateway = true;
     throw err;
   }
 }
@@ -293,7 +317,9 @@ async function fetchInitialHtmlPage(encodedId, timeoutMs) {
 async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
   const url = new URL(CAKE_GW_ENDPOINT);
   url.searchParams.set('encoded_id', encodedId);
-  url.searchParams.set('next_page', nextPage);
+  if (nextPage) {
+    url.searchParams.set('next_page', nextPage);
+  }
 
   const res = await fetch(url.toString(), {
     method: 'GET',
@@ -314,13 +340,27 @@ async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
     throw err;
   }
   if (!res.ok) {
-    throw makeHttpError(`Cake Gateway HTTP ${res.status} ở next_page.`, res.status);
+    throw makeHttpError(
+      `Cake Gateway HTTP ${res.status} ${nextPage ? 'ở next_page' : 'khi tải trang đầu'}.`,
+      res.status
+    );
   }
 
-  const json = await res.json();
-  const data = json?.data;
+  const contentType = res.headers?.get?.('content-type') || '';
+  const rawText = await res.text();
+  let json;
+  try {
+    json = JSON.parse(rawText);
+  } catch (parseErr) {
+    const diag = describeResponseDiagnostic(rawText, { status: res.status, contentType });
+    const err = new Error(`Cake Gateway trả về JSON không hợp lệ (${diag}): ${parseErr.message}`);
+    err.nonRetryable = true;
+    throw err;
+  }
+  const data = json?.data ?? json;
   if (!data || !Array.isArray(data.transactions)) {
-    const err = new Error('Phản hồi Cake Gateway không hợp lệ.');
+    const diag = describeResponseDiagnostic(rawText, { status: res.status, contentType });
+    const err = new Error(`Phản hồi Cake Gateway không hợp lệ (${diag}).`);
     err.nonRetryable = true;
     throw err;
   }
@@ -334,7 +374,7 @@ async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
 
 /**
  * Cào sao kê Cake:
- * - Trang 1 lấy từ HTML initial-statement-data.
+ * - Trang 1 ưu tiên lấy từ HTML initial-statement-data; nếu HTML lỗi cấu trúc hoặc 403 thì tự động fallback sang Gateway JSON.
  * - Các trang sau lặp qua `next_page` tối đa `maxPages`.
  * - Dừng sớm ngay khi gặp giao dịch đã tồn tại trong `stopOnHashes`.
  */
@@ -367,20 +407,36 @@ export async function fetchCakeStatement(encodedIdOrUrl, options = {}) {
   while (pagesFetched < maxPages) {
     let pageData;
     try {
+      const isInitialHtmlAttempt = pagesFetched === 0 && !startCursor;
       pageData = await fetchWithRetry(
         () =>
-          pagesFetched === 0 && !startCursor
+          isInitialHtmlAttempt
             ? fetchInitialHtmlPage(encodedId, timeoutMs)
             : fetchNextGatewayPage(encodedId, nextPage, timeoutMs),
         { maxRetries, retryDelayMs }
       );
     } catch (err) {
-      if (pagesFetched > 0) {
+      if (pagesFetched === 0 && !startCursor && err?.fallbackToGateway) {
+        try {
+          pageData = await fetchWithRetry(
+            () => fetchNextGatewayPage(encodedId, null, timeoutMs),
+            { maxRetries, retryDelayMs }
+          );
+        } catch (gwErr) {
+          const combined = new Error(
+            `${err?.message || String(err)} | Fallback JSON thất bại: ${gwErr?.message || String(gwErr)}`
+          );
+          combined.httpStatus = gwErr?.httpStatus ?? err?.httpStatus;
+          combined.nonRetryable = true;
+          throw combined;
+        }
+      } else if (pagesFetched > 0) {
         // Giữ nguyên kết quả hợp lệ từ các trang trước và continuation cursor nextPage để lượt sau tiếp tục
         partialError = err?.message || String(err);
         break;
+      } else {
+        throw err;
       }
-      throw err;
     }
 
     pagesFetched += 1;

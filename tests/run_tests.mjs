@@ -3293,3 +3293,93 @@ test('81) Logout ẩn vòng tròn & ngăn kéo job (không dừng/xóa job đang
   assert.ok(!logoutBlock.includes('.abort('), 'logout không được abort job đang chạy');
   assert.ok(!logoutBlock.includes('state.jobs = []'), 'logout không được xóa danh sách job đang chạy');
 });
+
+test('82) fetchCakeStatement fallback trang 1 từ HTML sang Gateway JSON (không gửi next_page=null) và báo rõ lỗi khi cả hai thất bại', async () => {
+  const { fetchCakeStatement } = await import('../src/cake/parser.js');
+  const origFetch = globalThis.fetch;
+
+  try {
+    // 1. HTML 200 thiếu initial-statement-data (SPA shell) -> fallback gw.cake.vn JSON thành công
+    const calledUrls = [];
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      calledUrls.push(u);
+      if (u.includes('statement.cake.vn/view')) {
+        return new Response('<!doctype html><html><head><title>Cake Statement</title></head><body><div id="app"></div></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response(
+        JSON.stringify({
+          data: {
+            group_info: { owner_name: 'Quỹ Em bé', balance: 2500000 },
+            transactions: [
+              { title: 'Nhận tiền', description: 'Fallback OK', detail: 'CK', amount: 150000, time: '24/12/2026, 09:30' },
+            ],
+            next_page: 'cursor_2',
+          },
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const okRes = await fetchCakeStatement('AbCdEfGh1234567890', { maxPages: 1, maxRetries: 1, retryDelayMs: 5 });
+    assert.equal(calledUrls.length, 2);
+    assert.ok(calledUrls[1].includes('gw.cake.vn/public/user-group-account/statement'));
+    assert.equal(new URL(calledUrls[1]).searchParams.has('next_page'), false, 'Trang 1 fallback không được gửi next_page=null');
+    assert.equal(okRes.groupInfo?.owner_name, 'Quỹ Em bé');
+    assert.equal(okRes.transactions.length, 1);
+    assert.equal(okRes.nextCursor, 'cursor_2');
+
+    // 2. HTML 403 -> fallback Gateway JSON root-level payload (không bọc trong data) vẫn thành công
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('statement.cake.vn/view')) {
+        return new Response('<html><title>403</title>403 Forbidden</html>', { status: 403 });
+      }
+      return new Response(
+        JSON.stringify({
+          group_info: { owner_name: 'Quỹ Root', balance: 100000 },
+          transactions: [
+            { title: 'Chuyển tiền', description: 'Root JSON', detail: 'Test', amount: -50000, time: '24/12/2026, 10:00' },
+          ],
+          next_page: null,
+        }),
+        { status: 200, headers: { 'content-type': 'application/json' } }
+      );
+    };
+
+    const rootRes = await fetchCakeStatement('AbCdEfGh1234567890', { maxPages: 1, maxRetries: 0, retryDelayMs: 5 });
+    assert.equal(rootRes.groupInfo?.owner_name, 'Quỹ Root');
+    assert.equal(rootRes.transactions.length, 1);
+
+    // 3. Cả HTML thiếu script lẫn Gateway JSON 403 -> ném lỗi gộp rõ ràng kèm chẩn đoán
+    globalThis.fetch = async (url) => {
+      const u = String(url);
+      if (u.includes('statement.cake.vn/view')) {
+        return new Response('<!doctype html><html><head><title>Just a moment...</title></head><body></body></html>', {
+          status: 200,
+          headers: { 'content-type': 'text/html; charset=utf-8' },
+        });
+      }
+      return new Response('Forbidden', { status: 403 });
+    };
+
+    await assert.rejects(
+      () => fetchCakeStatement('AbCdEfGh1234567890', { maxPages: 1, maxRetries: 0, retryDelayMs: 5 }),
+      (err) => {
+        const msg = err?.message || '';
+        assert.match(msg, /initial-statement-data/);
+        assert.match(msg, /title="Just a moment\.\.\."/);
+        assert.match(msg, /text\/html/);
+        assert.match(msg, /Fallback JSON thất bại/);
+        assert.match(msg, /HTTP 403/);
+        return true;
+      }
+    );
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+});
+
