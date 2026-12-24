@@ -3622,6 +3622,55 @@ test('86) dedupeTransactions hỗ trợ dry-run, strict/loose (CSV import), ưu 
   assert.ok(html.includes('/api/transactions/dedupe'));
 });
 
+test('87) Biểu đồ theo dõi theo từng quỹ (by_source) & chọn nhanh quỹ (pills <10 quỹ, dropdown >=10 quỹ)', async () => {
+  const { handleGetAnalytics } = await import('../src/api/analytics.js');
+  const mockEnv = {
+    DB: {
+      prepare: (sql) => ({
+        sql,
+        bind: (...args) => ({ sql, args }),
+      }),
+      async batch(stmts) {
+        assert.equal(stmts.length, 6, 'handleGetAnalytics phải chạy 6 câu query gồm cả by_source');
+        return [
+          { results: [{ total_income: 500000, total_expense: 200000, income_count: 2, expense_count: 1, tx_count: 3 }] },
+          { results: [{ current_balance: 300000 }] },
+          { results: [{ date: '2026-12-24', income: 500000, expense: 200000 }] },
+          { results: [] },
+          { results: [] },
+          {
+            results: [
+              { source_id: 1, name: 'Em bé', balance: 12000000, income: 300000, expense: 100000, tx_count: 2 },
+              { source_id: 2, name: 'Phòng NOC', balance: 8000000, income: 200000, expense: 100000, tx_count: 1 },
+            ],
+          },
+        ];
+      },
+    },
+  };
+  const res = await handleGetAnalytics(
+    new Request('https://example.com/api/analytics'),
+    mockEnv,
+    { chat_id: 'admin', role: 'admin' }
+  );
+  const body = await res.json();
+  assert.equal(res.status, 200);
+  assert.equal(body.by_source.length, 2);
+  assert.equal(body.by_source[0].name, 'Em bé');
+  assert.equal(body.by_source[0].net_flow, 200000);
+  assert.equal(body.by_source[1].balance, 8000000);
+
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce87' });
+  assert.ok(html.includes('id="fund-quick-bar"'));
+  assert.ok(html.includes('id="fund-quick-pills"'));
+  assert.ok(html.includes('id="fund-quick-select"'));
+  assert.ok(html.includes('sources.length >= 10'), 'Phải chuyển sang dropdown khi >= 10 quỹ');
+  assert.ok(html.includes('id="chart-by-fund"'));
+  assert.ok(html.includes('id="fund-chart-mode-flow"'));
+  assert.ok(html.includes('id="fund-chart-mode-balance"'));
+});
+
+
 
 
 

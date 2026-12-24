@@ -378,12 +378,28 @@ export async function handleGetAnalytics(request, env, auth) {
        LIMIT 6`
     ).bind(...params);
 
-    const [summaryRes, balanceRes, dailyRes, topExpenseRes, topIncomeRes] = await env.DB.batch([
+    const bySourceStmt = env.DB.prepare(
+      `SELECT
+         t.source_id,
+         COALESCE(NULLIF(TRIM(s.alias_name), ''), 'Quỹ #' || t.source_id) AS name,
+         COALESCE(s.balance, 0) AS balance,
+         COALESCE(SUM(CASE WHEN t.tx_type = 'income' THEN t.amount ELSE 0 END), 0) AS income,
+         COALESCE(SUM(CASE WHEN t.tx_type = 'expense' THEN ABS(t.amount) ELSE 0 END), 0) AS expense,
+         COUNT(*) AS tx_count
+       FROM transactions t
+       LEFT JOIN cake_sources s ON s.id = t.source_id
+       WHERE ${whereSql}
+       GROUP BY t.source_id
+       ORDER BY (income + expense) DESC`
+    ).bind(...params);
+
+    const [summaryRes, balanceRes, dailyRes, topExpenseRes, topIncomeRes, bySourceRes] = await env.DB.batch([
       summaryStmt,
       balanceStmt,
       dailyStmt,
       topExpenseStmt,
       topIncomeStmt,
+      bySourceStmt,
     ]);
 
     const rawSummary = summaryRes.results?.[0] || {};
@@ -404,6 +420,15 @@ export async function handleGetAnalytics(request, env, auth) {
         date: r.date,
         income: Number(r.income || 0),
         expense: Number(r.expense || 0),
+      })),
+      by_source: (bySourceRes.results || []).map((r) => ({
+        source_id: Number(r.source_id),
+        name: r.name || `Quỹ #${r.source_id}`,
+        balance: Number(r.balance || 0),
+        income: Number(r.income || 0),
+        expense: Number(r.expense || 0),
+        net_flow: Number(r.income || 0) - Number(r.expense || 0),
+        tx_count: Number(r.tx_count || 0),
       })),
       top_counterparties: {
         expense: (topExpenseRes.results || []).map((r) => ({

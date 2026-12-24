@@ -230,6 +230,16 @@ export function renderAppHtml(initialContext = {}) {
           </div>
         </div>
 
+        <div id="fund-quick-bar" class="hidden bg-white border border-slate-200 rounded-2xl px-3.5 py-2.5 sm:px-4 sm:py-3 flex flex-wrap items-center gap-2">
+          <span class="text-[11px] font-semibold uppercase tracking-wide text-slate-500 shrink-0">Quỹ:</span>
+          <div id="fund-quick-pills" class="flex flex-wrap items-center gap-1.5 flex-1 min-w-0"></div>
+          <div id="fund-quick-select-wrap" class="hidden flex-1 min-w-[200px] max-w-sm">
+            <select id="fund-quick-select" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs sm:text-sm font-medium text-slate-800">
+              <option value="all">Tất cả các quỹ</option>
+            </select>
+          </div>
+        </div>
+
         <div class="grid grid-cols-2 lg:grid-cols-4 gap-3 sm:gap-4">
           <div class="bg-white border border-slate-200 rounded-2xl p-3.5 sm:p-5">
             <div class="text-[11px] sm:text-xs font-semibold uppercase text-slate-500 mb-1.5">Số dư hiện tại</div>
@@ -277,6 +287,20 @@ export function renderAppHtml(initialContext = {}) {
             </div>
             <div class="h-64 relative"><canvas id="chart-partners"></canvas></div>
           </div>
+        </div>
+
+        <div id="chart-by-fund-card" class="hidden bg-white border border-slate-200 rounded-2xl p-5">
+          <div class="flex flex-wrap items-center justify-between gap-2 mb-3">
+            <div>
+              <h2 class="text-sm font-bold text-slate-900">Biểu đồ theo dõi theo từng quỹ</h2>
+              <p class="text-[11px] text-slate-500">Bấm trực tiếp vào cột của quỹ để lọc nhanh KPI, biểu đồ &amp; giao dịch</p>
+            </div>
+            <div class="inline-flex rounded-lg bg-slate-100 p-0.5 text-xs font-medium">
+              <button type="button" id="fund-chart-mode-flow" class="px-2.5 py-1 rounded-md bg-white text-slate-900 shadow-xs font-semibold">Thu / Chi</button>
+              <button type="button" id="fund-chart-mode-balance" class="px-2.5 py-1 rounded-md text-slate-600">Số dư</button>
+            </div>
+          </div>
+          <div class="h-64 relative"><canvas id="chart-by-fund"></canvas></div>
         </div>
 
         <div class="bg-white border border-slate-200 rounded-2xl overflow-hidden">
@@ -1564,6 +1588,8 @@ export function renderAppHtml(initialContext = {}) {
       jobDrawerOpen: false,
       tabLoaded: {},
       analytics: null,
+      fundChartMode: 'flow',
+      fundChart: null,
       adminSettings: null,
       page: 1,
       pageSizeOptions: Array.isArray(INITIAL_CONTEXT.pageSizeOptions) && INITIAL_CONTEXT.pageSizeOptions.length ? INITIAL_CONTEXT.pageSizeOptions : [20, 50, 100],
@@ -2458,6 +2484,7 @@ export function renderAppHtml(initialContext = {}) {
         mobFund.value = select.value;
         mobFund.disabled = select.disabled;
       }
+      renderQuickFundBar();
 
       const shareListEl = document.getElementById('share-sources-list');
       if (shareListEl) {
@@ -2694,6 +2721,135 @@ export function renderAppHtml(initialContext = {}) {
             }
           }
         }
+      });
+
+      renderByFundChart();
+    }
+
+    function renderQuickFundBar() {
+      const bar = document.getElementById('fund-quick-bar');
+      const pillsEl = document.getElementById('fund-quick-pills');
+      const selectWrap = document.getElementById('fund-quick-select-wrap');
+      const quickSelect = document.getElementById('fund-quick-select');
+      const mainSelect = document.getElementById('filter-fund');
+      if (!bar || !pillsEl || !selectWrap || !quickSelect || !mainSelect) return;
+
+      const sources = Array.isArray(state.sources) ? state.sources : [];
+      const isLockedSingle = ROLE === 'viewer' && LOCKED_SOURCE_ID && LOCKED_SOURCE_ID !== 'all' && sources.length <= 1;
+      if (sources.length === 0 || isLockedSingle) {
+        bar.classList.add('hidden');
+        return;
+      }
+
+      bar.classList.remove('hidden');
+      const currentVal = String(mainSelect.value || 'all');
+      const useDropdown = sources.length >= 10;
+
+      if (useDropdown) {
+        pillsEl.classList.add('hidden');
+        selectWrap.classList.remove('hidden');
+        quickSelect.innerHTML = '<option value="all">Tất cả các quỹ (' + sources.length + ')</option>' +
+          sources.map((s) => '<option value="' + Number(s.id) + '">' + esc(s.alias_name || s.encoded_id || ('Quỹ #' + s.id)) + '</option>').join('');
+        quickSelect.value = currentVal;
+        quickSelect.disabled = mainSelect.disabled;
+      } else {
+        selectWrap.classList.add('hidden');
+        pillsEl.classList.remove('hidden');
+        const activeCls = 'bg-cake-600 text-white border-cake-600 shadow-xs';
+        const idleCls = 'bg-slate-50 text-slate-700 border-slate-200 hover:bg-slate-100';
+        const allBtn = '<button type="button" data-action="quick-fund" data-fund="all" class="px-2.5 py-1 rounded-full border text-xs font-semibold transition whitespace-nowrap ' + (currentVal === 'all' ? activeCls : idleCls) + '">Tất cả (' + sources.length + ')</button>';
+        const fundBtns = sources.map((s) => {
+          const sid = String(s.id);
+          const label = s.alias_name || s.encoded_id || ('Quỹ #' + s.id);
+          return '<button type="button" data-action="quick-fund" data-fund="' + esc(sid) + '" class="px-2.5 py-1 rounded-full border text-xs font-semibold transition whitespace-nowrap ' + (currentVal === sid ? activeCls : idleCls) + '">' + esc(label) + '</button>';
+        }).join('');
+        pillsEl.innerHTML = allBtn + fundBtns;
+      }
+    }
+
+    function selectQuickFund(fundVal) {
+      const mainSelect = document.getElementById('filter-fund');
+      if (!mainSelect || mainSelect.disabled) return;
+      const nextVal = String(fundVal || 'all');
+      if (mainSelect.value === nextVal && nextVal !== 'all') {
+        // Click lại vào quỹ đang chọn -> quay về Tất cả
+        mainSelect.value = 'all';
+      } else {
+        mainSelect.value = nextVal;
+      }
+      mainSelect.dispatchEvent(new Event('change', { bubbles: true }));
+    }
+
+    function renderByFundChart() {
+      const card = document.getElementById('chart-by-fund-card');
+      const canvas = document.getElementById('chart-by-fund');
+      if (!card || !canvas) return;
+
+      const sources = Array.isArray(state.sources) ? state.sources : [];
+      if (!sources.length) {
+        card.classList.add('hidden');
+        return;
+      }
+      card.classList.remove('hidden');
+
+      const flowBtn = document.getElementById('fund-chart-mode-flow');
+      const balBtn = document.getElementById('fund-chart-mode-balance');
+      const isFlow = state.fundChartMode !== 'balance';
+      if (flowBtn && balBtn) {
+        flowBtn.className = isFlow ? 'px-2.5 py-1 rounded-md bg-white text-slate-900 shadow-xs font-semibold' : 'px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900';
+        balBtn.className = !isFlow ? 'px-2.5 py-1 rounded-md bg-white text-slate-900 shadow-xs font-semibold' : 'px-2.5 py-1 rounded-md text-slate-600 hover:text-slate-900';
+      }
+
+      const bySourceMap = new Map();
+      const apiList = Array.isArray(state.analytics?.by_source) ? state.analytics.by_source : [];
+      for (const item of apiList) {
+        bySourceMap.set(Number(item.source_id), item);
+      }
+
+      const selectedFund = String(document.getElementById('filter-fund')?.value || 'all');
+      const rows = sources
+        .filter((s) => selectedFund === 'all' || String(s.id) === selectedFund)
+        .map((s) => {
+          const agg = bySourceMap.get(Number(s.id)) || {};
+          return {
+            source_id: Number(s.id),
+            name: s.alias_name || s.encoded_id || ('Quỹ #' + s.id),
+            balance: Number(agg.balance !== undefined ? agg.balance : (s.balance || 0)),
+            income: Number(agg.income || 0),
+            expense: Number(agg.expense || 0),
+          };
+        });
+
+      const labels = rows.map((r) => r.name.length > 18 ? r.name.slice(0, 16) + '…' : r.name);
+      const datasets = isFlow
+        ? [
+            { label: 'Thu', data: rows.map((r) => r.income), backgroundColor: '#10b981', borderRadius: 4 },
+            { label: 'Chi', data: rows.map((r) => r.expense), backgroundColor: '#f43f5e', borderRadius: 4 },
+          ]
+        : [
+            { label: 'Số dư', data: rows.map((r) => r.balance), backgroundColor: '#6366f1', borderRadius: 4 },
+          ];
+
+      if (state.fundChart) state.fundChart.destroy();
+      state.fundChart = new Chart(canvas, {
+        type: 'bar',
+        data: { labels, datasets },
+        options: {
+          responsive: true,
+          maintainAspectRatio: false,
+          onClick: (_evt, elements) => {
+            if (!elements || !elements.length) return;
+            const idx = elements[0].index;
+            if (rows[idx]) selectQuickFund(String(rows[idx].source_id));
+          },
+          plugins: {
+            tooltip: {
+              callbacks: {
+                label: (ctx) => ' ' + (ctx.dataset.label || '') + ': ' + fmtVND(Number(ctx.raw || 0)),
+              },
+            },
+          },
+        },
       });
     }
 
@@ -3792,6 +3948,7 @@ export function renderAppHtml(initialContext = {}) {
       if (document.getElementById('mob-filter-type')) document.getElementById('mob-filter-type').value = 'all';
       if (document.getElementById('mob-filter-search')) document.getElementById('mob-filter-search').value = '';
       if (document.getElementById('mob-filter-min-amount')) document.getElementById('mob-filter-min-amount').value = '';
+      renderQuickFundBar();
       updateTableHeaderIndicators();
       highlightPresetBtn('all');
       updateFilterBadge();
@@ -3801,6 +3958,7 @@ export function renderAppHtml(initialContext = {}) {
 
     ['filter-fund', 'filter-from', 'filter-to', 'filter-type', 'filter-sort'].forEach(id => {
       document.getElementById(id).addEventListener('change', () => {
+        if (id === 'filter-fund') renderQuickFundBar();
         if (id === 'filter-from' || id === 'filter-to') highlightPresetBtn('');
         updateFilterBadge();
         state.page = 1;
@@ -4071,6 +4229,15 @@ export function renderAppHtml(initialContext = {}) {
     });
     document.getElementById('doughnut-mode-expense').addEventListener('click', () => { state.doughnutMode = 'expense'; renderCharts(); });
     document.getElementById('doughnut-mode-income').addEventListener('click', () => { state.doughnutMode = 'income'; renderCharts(); });
+    document.getElementById('fund-quick-select')?.addEventListener('change', (e) => {
+      const mainSelect = document.getElementById('filter-fund');
+      if (mainSelect && !mainSelect.disabled) {
+        mainSelect.value = e.target.value;
+        mainSelect.dispatchEvent(new Event('change', { bubbles: true }));
+      }
+    });
+    document.getElementById('fund-chart-mode-flow')?.addEventListener('click', () => { state.fundChartMode = 'flow'; renderByFundChart(); });
+    document.getElementById('fund-chart-mode-balance')?.addEventListener('click', () => { state.fundChartMode = 'balance'; renderByFundChart(); });
 
 
 
@@ -5949,6 +6116,7 @@ export function renderAppHtml(initialContext = {}) {
       if (!btn) return;
       const act = btn.getAttribute('data-action');
       const id = btn.getAttribute('data-id') || '';
+      if (act === 'quick-fund') return selectQuickFund(btn.getAttribute('data-fund') || 'all');
       if (act === 'delete-passkey') return window.deleteAdminPasskeyItem && window.deleteAdminPasskeyItem(id);
       if (act === 'revoke-session') return window.revokeAdminSessionItem && window.revokeAdminSessionItem(id);
       if (act === 'share-announce') return window.openShareAnnounceModal && window.openShareAnnounceModal(id);
