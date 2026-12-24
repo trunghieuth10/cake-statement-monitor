@@ -29,6 +29,7 @@ import {
   deleteTransaction,
   deleteTransactionsBulk,
   clearSourceTransactions,
+  dedupeTransactions,
   createSession,
   validateAndTouchSession,
   revokeSession,
@@ -2773,6 +2774,47 @@ export default {
           });
         } catch (err) {
           return json({ error: err?.message || 'Không thể xóa giao dịch.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/transactions/dedupe' && request.method === 'POST') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền dọn giao dịch trùng.' }, 403);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const rawSourceId = body?.source_id;
+          const sourceId = rawSourceId !== undefined && rawSourceId !== null && rawSourceId !== '' && rawSourceId !== 'all'
+            ? Number(rawSourceId)
+            : null;
+          if (sourceId !== null) {
+            if (!Number.isInteger(sourceId) || sourceId <= 0) {
+              return json({ error: 'source_id không hợp lệ.' }, 400);
+            }
+            const src = isAdmin
+              ? await getSourceByIdAdmin(env.DB, sourceId)
+              : await getSourceById(env.DB, sourceId, auth.chat_id);
+            if (!src) return json({ error: 'Không tìm thấy quỹ cần dọn trùng.' }, 404);
+          }
+          const matchMode = body?.match_mode === 'loose' ? 'loose' : 'strict';
+          const dryRun = body?.dry_run !== false;
+          const result = await dedupeTransactions(env.DB, {
+            sourceId,
+            chatId: isAdmin ? null : auth.chat_id,
+            matchMode,
+            dryRun,
+          });
+          return json({
+            ok: true,
+            total_scanned: result.totalScanned,
+            kept_count: result.keptCount,
+            duplicate_count: result.duplicateCount,
+            deleted_count: result.deletedCount,
+            rehashed_count: result.rehashedCount,
+            match_mode: result.matchMode,
+            dry_run: result.dryRun,
+            sample_duplicates: result.sampleDuplicates,
+          });
+        } catch (err) {
+          return json({ error: err?.message || 'Không thể kiểm tra/dọn giao dịch trùng.' }, 400);
         }
       }
 

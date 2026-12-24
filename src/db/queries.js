@@ -1,4 +1,5 @@
 // src/db/queries.js
+import { computeTxHash } from '../cake/parser.js';
 
 export const DEFAULT_USER_MAX_SOURCES = 3;
 export const DEFAULT_USER_MIN_SCAN_INTERVAL = 10;
@@ -1947,6 +1948,148 @@ export async function clearSourceTransactions(db, sourceId, chatId = null, optio
   }
 
   return { deletedCount, affectedSourceIds: [sid], resetSync };
+}
+
+function normalizeDedupeTime(rawTime) {
+  const s = String(rawTime ?? '').trim().replace(/\s+/g, ' ');
+  const m = s.match(/^(\d{1,2})\/(\d{1,2})\/(\d{4})(?:[,\s]+(\d{1,2}):(\d{2})(?::(\d{2}))?)?$/);
+  if (m) {
+    const [, dd, mm, yyyy, hh = '00', min = '00'] = m;
+    return `${dd.padStart(2, '0')}/${mm.padStart(2, '0')}/${yyyy}, ${hh.padStart(2, '0')}:${min}`;
+  }
+  return s.toLowerCase();
+}
+
+function normalizeDedupeText(val) {
+  return String(val ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
+}
+
+export async function dedupeTransactions(db, {
+  sourceId = null,
+  chatId = null,
+  matchMode = 'strict',
+  dryRun = true,
+} = {}) {
+  const mode = matchMode === 'loose' ? 'loose' : 'strict';
+  const isDryRun = Boolean(dryRun);
+  const where = [];
+  const params = [];
+
+  if (sourceId !== null && sourceId !== undefined && Number(sourceId) > 0) {
+    where.push('t.source_id = ?');
+    params.push(Number(sourceId));
+  }
+  if (chatId !== null && chatId !== undefined) {
+    where.push('t.chat_id = ?');
+    params.push(String(chatId));
+  }
+
+  const sql = `
+    SELECT t.id, t.source_id, t.tx_hash, t.title, t.description, t.detail,
+           t.amount, t.tx_type, t.tx_time_str, t.tx_timestamp, t.notified, t.note,
+           s.encoded_id, COALESCE(NULLIF(TRIM(s.alias_name), ''), 'Quỹ #' || t.source_id) AS source_name
+    FROM transactions t
+    LEFT JOIN cake_sources s ON s.id = t.source_id
+    ${where.length ? 'WHERE ' + where.join(' AND ') : ''}
+    ORDER BY t.id ASC
+  `;
+
+  const stmt = params.length ? db.prepare(sql).bind(...params) : db.prepare(sql);
+  const { results } = await stmt.all();
+  const rows = results || [];
+
+  const groups = new Map();
+  for (const r of rows) {
+    const encId = r.encoded_id || String(r.source_id);
+    const canonicalHash = r.tx_time_str
+      ? await computeTxHash(encId, {
+          time: r.tx_time_str,
+          amount: Number(r.amount || 0),
+          title: r.title ?? '',
+          description: r.description ?? '',
+          detail: r.detail ?? '',
+        })
+      : String(r.tx_hash);
+
+    const groupKey = mode === 'loose'
+      ? `${Number(r.source_id)}|${normalizeDedupeTime(r.tx_time_str)}|${Math.trunc(Number(r.amount || 0))}|${normalizeDedupeText(r.description)}`
+      : `${Number(r.source_id)}|${canonicalHash}`;
+
+    if (!groups.has(groupKey)) groups.set(groupKey, []);
+    groups.get(groupKey).push({ row: r, canonicalHash });
+  }
+
+  const deleteIds = [];
+  const rehashUpdates = [];
+  const sampleDuplicates = [];
+  const keptCount = groups.size;
+
+  for (const entries of groups.values()) {
+    // Ưu tiên giữ dòng: (1) có note -> (2) đã notified -> (3) id nhỏ nhất
+    entries.sort((a, b) => {
+      const aNote = Boolean(String(a.row.note || '').trim()) ? 1 : 0;
+      const bNote = Boolean(String(b.row.note || '').trim()) ? 1 : 0;
+      if (aNote !== bNote) return bNote - aNote;
+      const aNotif = Number(a.row.notified || 0) ? 1 : 0;
+      const bNotif = Number(b.row.notified || 0) ? 1 : 0;
+      if (aNotif !== bNotif) return bNotif - aNotif;
+      return Number(a.row.id) - Number(b.row.id);
+    });
+
+    const keeper = entries[0];
+    if (keeper.row.tx_hash !== keeper.canonicalHash) {
+      rehashUpdates.push({ id: Number(keeper.row.id), txHash: keeper.canonicalHash });
+    }
+
+    for (let i = 1; i < entries.length; i++) {
+      const dup = entries[i].row;
+      deleteIds.push(Number(dup.id));
+      if (sampleDuplicates.length < 10) {
+        sampleDuplicates.push({
+          id: Number(dup.id),
+          kept_id: Number(keeper.row.id),
+          source_name: dup.source_name,
+          tx_time_str: dup.tx_time_str,
+          amount: Number(dup.amount || 0),
+          description: dup.description || dup.title || '',
+          reason: dup.tx_hash === keeper.row.tx_hash ? 'same_hash' : (mode === 'loose' ? 'loose_match' : 'legacy_hash'),
+        });
+      }
+    }
+  }
+
+  let deletedCount = 0;
+  let rehashedCount = 0;
+  if (!isDryRun) {
+    for (let i = 0; i < deleteIds.length; i += D1_BATCH_CHUNK_SIZE) {
+      const chunk = deleteIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      const res = await db.prepare(`DELETE FROM transactions WHERE id IN (${placeholders})`).bind(...chunk).run();
+      deletedCount += Number(res?.meta?.changes || 0);
+    }
+
+    for (let i = 0; i < rehashUpdates.length; i += D1_BATCH_CHUNK_SIZE) {
+      const chunk = rehashUpdates.slice(i, i + D1_BATCH_CHUNK_SIZE);
+      const stmts = chunk.map((u) =>
+        db.prepare(`UPDATE OR IGNORE transactions SET tx_hash = ? WHERE id = ?`).bind(u.txHash, u.id)
+      );
+      const resultsBatch = await db.batch(stmts);
+      for (const r of resultsBatch || []) {
+        rehashedCount += Number(r?.meta?.changes || 0);
+      }
+    }
+  }
+
+  return {
+    totalScanned: rows.length,
+    keptCount,
+    duplicateCount: deleteIds.length,
+    deletedCount,
+    rehashedCount: isDryRun ? rehashUpdates.length : rehashedCount,
+    matchMode: mode,
+    dryRun: isDryRun,
+    sampleDuplicates,
+  };
 }
 
 export const SESSION_IDLE_TIMEOUT_SEC = 300; // 5 phút không hoạt động tự hết hạn

@@ -292,6 +292,9 @@ export function renderAppHtml(initialContext = {}) {
               <button id="btn-open-bulk-delete" type="button" class="px-2.5 py-2 md:px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-rose-700 whitespace-nowrap truncate">
                 Xóa
               </button>
+              <button id="btn-open-dedupe" type="button" class="px-2.5 py-2 md:px-3 rounded-xl border border-teal-200 bg-teal-50 hover:bg-teal-100 text-xs font-semibold text-teal-700 whitespace-nowrap truncate">
+                Dọn trùng
+              </button>
               <button id="btn-open-import" type="button" class="px-2.5 py-2 md:px-3 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 whitespace-nowrap truncate">
                 + Import cũ
               </button>
@@ -1424,6 +1427,38 @@ export function renderAppHtml(initialContext = {}) {
     </div>
   </div>
 
+  <!-- Modal: Deduplicate Transactions -->
+  <div id="tx-dedupe-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="text-base font-bold text-slate-900">Tự lọc &amp; dọn giao dịch trùng</h3>
+        <button type="button" id="btn-close-dedupe-modal" class="text-slate-400 hover:text-slate-600 text-lg font-bold">&times;</button>
+      </div>
+      <div class="space-y-3 text-sm text-slate-700">
+        <p id="dedupe-scope-label" class="text-xs text-slate-500">Phạm vi: Tất cả quỹ</p>
+        <div>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Chế độ nhận diện trùng</label>
+          <select id="dedupe-match-mode" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs">
+            <option value="strict">Chuẩn xác (cùng thời gian, số tiền, title, mô tả, nội dung)</option>
+            <option value="loose">Mở rộng — gộp cả CSV import (cùng thời gian, số tiền, mô tả)</option>
+          </select>
+        </div>
+        <p class="text-[11px] text-slate-500">
+          Hệ thống luôn ưu tiên giữ lại giao dịch <strong>có ghi chú (note)</strong> → <strong>đã thông báo</strong> → <strong>ID cũ nhất</strong>, đồng thời chuẩn hóa lại <code>tx_hash</code> để lần quét sau không bị trùng lại.
+        </p>
+        <div id="dedupe-result-box" class="hidden rounded-xl border border-slate-200 bg-slate-50 p-3 text-xs space-y-2">
+          <div id="dedupe-result-summary" class="font-semibold text-slate-800"></div>
+          <div id="dedupe-sample-list" class="max-h-40 overflow-y-auto space-y-1 text-[11px] text-slate-600"></div>
+        </div>
+        <div class="flex flex-wrap items-center justify-end gap-2 pt-2">
+          <button type="button" id="btn-cancel-dedupe-modal" class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-medium">Đóng</button>
+          <button type="button" id="btn-preview-dedupe" class="px-3.5 py-2 rounded-xl border border-teal-200 bg-teal-50 hover:bg-teal-100 text-teal-800 text-xs font-semibold">Kiểm tra trùng</button>
+          <button type="button" id="btn-confirm-dedupe" disabled class="px-3.5 py-2 rounded-xl bg-teal-600 hover:bg-teal-700 disabled:opacity-40 text-white text-xs font-semibold">Xác nhận dọn</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Import Historical Transactions -->
   <div id="tx-import-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
     <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
@@ -2022,6 +2057,7 @@ export function renderAppHtml(initialContext = {}) {
         document.getElementById('btn-open-import').classList.add('hidden');
         document.getElementById('btn-open-resend').classList.add('hidden');
         document.getElementById('btn-open-bulk-delete').classList.add('hidden');
+        document.getElementById('btn-open-dedupe').classList.add('hidden');
         document.getElementById('th-tx-select').classList.add('hidden');
         document.getElementById('mob-select-all-wrap')?.classList.add('hidden');
         document.getElementById('th-tx-select-filter').classList.add('hidden');
@@ -2041,6 +2077,7 @@ export function renderAppHtml(initialContext = {}) {
         document.getElementById('btn-open-import').classList.remove('hidden');
         document.getElementById('btn-open-resend').classList.remove('hidden');
         document.getElementById('btn-open-bulk-delete').classList.remove('hidden');
+        document.getElementById('btn-open-dedupe').classList.remove('hidden');
         document.getElementById('th-tx-select').classList.remove('hidden');
         document.getElementById('mob-select-all-wrap')?.classList.remove('hidden');
         document.getElementById('th-tx-select-filter').classList.remove('hidden');
@@ -2080,6 +2117,7 @@ export function renderAppHtml(initialContext = {}) {
         document.getElementById('btn-open-import').classList.remove('hidden');
         document.getElementById('btn-open-resend').classList.remove('hidden');
         document.getElementById('btn-open-bulk-delete').classList.remove('hidden');
+        document.getElementById('btn-open-dedupe').classList.remove('hidden');
         document.getElementById('th-tx-select').classList.remove('hidden');
         document.getElementById('mob-select-all-wrap')?.classList.remove('hidden');
         document.getElementById('th-tx-select-filter').classList.remove('hidden');
@@ -4138,6 +4176,100 @@ export function renderAppHtml(initialContext = {}) {
       } finally {
         confirmBtn.disabled = false;
       }
+    });
+
+    const closeDedupeModal = () => {
+      document.getElementById('tx-dedupe-modal')?.classList.add('hidden');
+    };
+    document.getElementById('btn-close-dedupe-modal')?.addEventListener('click', closeDedupeModal);
+    document.getElementById('btn-cancel-dedupe-modal')?.addEventListener('click', closeDedupeModal);
+
+    let lastDedupeCount = 0;
+    function getDedupeScope() {
+      const fundFilter = document.getElementById('filter-fund')?.value;
+      if (fundFilter && fundFilter !== 'all') {
+        const src = state.sources.find((s) => Number(s.id) === Number(fundFilter));
+        return { sourceId: Number(fundFilter), label: src ? (src.alias_name || ('Quỹ #' + src.id)) : ('Quỹ #' + fundFilter) };
+      }
+      return { sourceId: null, label: 'Tất cả các quỹ' };
+    }
+
+    async function runDedupeRequest(dryRun) {
+      const scope = getDedupeScope();
+      const matchMode = document.getElementById('dedupe-match-mode')?.value === 'loose' ? 'loose' : 'strict';
+      const previewBtn = document.getElementById('btn-preview-dedupe');
+      const confirmBtn = document.getElementById('btn-confirm-dedupe');
+      const resultBox = document.getElementById('dedupe-result-box');
+      const summaryEl = document.getElementById('dedupe-result-summary');
+      const sampleEl = document.getElementById('dedupe-sample-list');
+
+      previewBtn.disabled = true;
+      confirmBtn.disabled = true;
+      try {
+        const res = await api('/api/transactions/dedupe', {
+          method: 'POST',
+          body: JSON.stringify({
+            source_id: scope.sourceId,
+            match_mode: matchMode,
+            dry_run: dryRun,
+          }),
+        });
+        resultBox.classList.remove('hidden');
+        if (dryRun) {
+          lastDedupeCount = Number(res.duplicate_count || 0);
+          summaryEl.textContent =
+            'Đã quét ' + Number(res.total_scanned || 0) + ' giao dịch • Phát hiện ' +
+            lastDedupeCount + ' bản trùng' +
+            (Number(res.rehashed_count || 0) > 0 ? ' • ' + Number(res.rehashed_count) + ' hash cũ cần chuẩn hóa' : '') + '.';
+          const samples = Array.isArray(res.sample_duplicates) ? res.sample_duplicates : [];
+          sampleEl.innerHTML = samples.length
+            ? samples.map((x) =>
+                '<div class="p-1.5 rounded-lg bg-white border border-slate-200">' +
+                '<span class="font-semibold text-rose-600">Xóa #' + Number(x.id) + '</span> → giữ #' + Number(x.kept_id) +
+                ' • ' + esc(x.tx_time_str) + ' • ' + fmtVND(x.amount) + ' • ' + esc(x.description) +
+                '</div>'
+              ).join('') + (lastDedupeCount > samples.length ? '<div class="text-slate-400 pt-1">... và ' + (lastDedupeCount - samples.length) + ' giao dịch trùng khác.</div>' : '')
+            : '<div class="text-emerald-700">Không có giao dịch trùng nào!</div>';
+          confirmBtn.disabled = lastDedupeCount === 0 && Number(res.rehashed_count || 0) === 0;
+          confirmBtn.textContent = lastDedupeCount > 0 ? 'Xác nhận dọn ' + lastDedupeCount + ' bản trùng' : 'Chuẩn hóa hash';
+        } else {
+          lastDedupeCount = 0;
+          closeDedupeModal();
+          toast(
+            'Đã xóa ' + Number(res.deleted_count || 0) + ' giao dịch trùng' +
+            (Number(res.rehashed_count || 0) > 0 ? ' và chuẩn hóa ' + Number(res.rehashed_count) + ' tx_hash.' : '.')
+          );
+          await loadDashboard();
+        }
+      } catch (err) {
+        toast(err.message || 'Không thể kiểm tra/dọn trùng.', true);
+      } finally {
+        previewBtn.disabled = false;
+      }
+    }
+
+    document.getElementById('btn-open-dedupe')?.addEventListener('click', () => {
+      const scope = getDedupeScope();
+      document.getElementById('dedupe-scope-label').textContent = 'Phạm vi: ' + scope.label;
+      document.getElementById('dedupe-result-box').classList.add('hidden');
+      document.getElementById('dedupe-sample-list').innerHTML = '';
+      document.getElementById('btn-confirm-dedupe').disabled = true;
+      document.getElementById('btn-confirm-dedupe').textContent = 'Xác nhận dọn';
+      document.getElementById('tx-dedupe-modal')?.classList.remove('hidden');
+      runDedupeRequest(true);
+    });
+
+    document.getElementById('dedupe-match-mode')?.addEventListener('change', () => {
+      runDedupeRequest(true);
+    });
+    document.getElementById('btn-preview-dedupe')?.addEventListener('click', () => {
+      runDedupeRequest(true);
+    });
+    document.getElementById('btn-confirm-dedupe')?.addEventListener('click', async () => {
+      if (lastDedupeCount > 0 && !confirm('Xác nhận xóa ' + lastDedupeCount + ' giao dịch trùng? (Hệ thống luôn giữ bản ghi có ghi chú / đã thông báo / ID cũ nhất.)')) {
+        return;
+      }
+      await runDedupeRequest(false);
     });
 
     window.toggleTxSelect = (id, checked) => {

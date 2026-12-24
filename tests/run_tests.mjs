@@ -3572,6 +3572,57 @@ test('85) Xóa giao dịch hàng loạt / xóa toàn bộ quỹ để bot pull l
   assert.ok(html.includes('id="bulk-delete-clear-fund"'));
 });
 
+test('86) dedupeTransactions hỗ trợ dry-run, strict/loose (CSV import), ưu tiên giữ bản có note và chuẩn hóa tx_hash', async () => {
+  const { dedupeTransactions } = await import('../src/db/queries.js');
+  const rows = [
+    { id: 1, source_id: 5, tx_hash: 'old_hash_1', encoded_id: 'EncFundX_123456', source_name: 'Quỹ X', title: 'Nhận tiền', description: 'NGUYEN  A', detail: 'CK', amount: 100000, tx_type: 'income', tx_time_str: '1/2/2026, 9:05', tx_timestamp: 1000, notified: 1, note: '' },
+    { id: 2, source_id: 5, tx_hash: 'new_hash_2', encoded_id: 'EncFundX_123456', source_name: 'Quỹ X', title: 'Nhận tiền', description: 'NGUYEN A', detail: 'CK', amount: 100000, tx_type: 'income', tx_time_str: '01/02/2026, 09:05', tx_timestamp: 1000, notified: 0, note: 'Đã đối soát' },
+    { id: 3, source_id: 5, tx_hash: 'csv_hash_3', encoded_id: 'EncFundX_123456', source_name: 'Quỹ X', title: 'Chuyển khoản từ Cake', description: 'NGUYEN A', detail: 'Khác detail CSV', amount: 100000, tx_type: 'income', tx_time_str: '01/02/2026, 09:05', tx_timestamp: 1000, notified: 0, note: '' },
+  ];
+
+  const ops = [];
+  const mockDb = {
+    prepare: (sql) => ({
+      sql,
+      async all() { return { results: rows }; },
+      bind: (...args) => ({
+        sql,
+        args,
+        async all() { return { results: rows }; },
+        async run() {
+          ops.push({ op: 'run', sql, args });
+          return { meta: { changes: args.length } };
+        },
+      }),
+    }),
+    async batch(stmts) {
+      ops.push({ op: 'batch', stmts });
+      return stmts.map(() => ({ meta: { changes: 1 } }));
+    },
+  };
+
+  // Strict dry-run: only #1 and #2 match (#3 has different title/detail)
+  const strictDry = await dedupeTransactions(mockDb, { sourceId: 5, matchMode: 'strict', dryRun: true });
+  assert.equal(strictDry.totalScanned, 3);
+  assert.equal(strictDry.duplicateCount, 1);
+  assert.equal(strictDry.sampleDuplicates[0].kept_id, 2, 'Phải giữ dòng #2 vì có note');
+  assert.equal(strictDry.sampleDuplicates[0].id, 1);
+  assert.equal(ops.length, 0, 'Dry-run không được sửa DB');
+
+  // Loose execute: #1, #2, #3 all merge into #2 (has note)
+  const looseExec = await dedupeTransactions(mockDb, { sourceId: 5, matchMode: 'loose', dryRun: false });
+  assert.equal(looseExec.duplicateCount, 2);
+  assert.equal(looseExec.deletedCount, 2);
+  assert.ok(ops.some((o) => o.op === 'run' && o.sql.includes('DELETE FROM transactions WHERE id IN') && o.args.includes(1) && o.args.includes(3)));
+  assert.ok(ops.some((o) => o.op === 'batch' && o.stmts[0].sql.includes('UPDATE OR IGNORE transactions SET tx_hash')));
+
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce86' });
+  assert.ok(html.includes('id="btn-open-dedupe"'));
+  assert.ok(html.includes('id="tx-dedupe-modal"'));
+  assert.ok(html.includes('/api/transactions/dedupe'));
+});
+
+
 
 
 
