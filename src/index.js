@@ -76,6 +76,21 @@ import {
   normalizeWebhookHeaders,
 } from './db/queries.js';
 import { createFullBackup, restoreFullBackup } from './db/backup.js';
+import {
+  R2_CONFIG_SETTING_KEY,
+  R2_LAST_BACKUP_AT_KEY,
+  R2_LAST_STATUS_KEY,
+  DEFAULT_R2_MAX_BACKUPS,
+  DEFAULT_R2_INTERVAL_HOURS,
+  normalizeS3ConfigInput,
+  formatBackupKey,
+  maskSecretValue,
+  s3PutObject,
+  s3GetObject,
+  s3DeleteObject,
+  s3ListObjects,
+  enforceS3Retention,
+} from './db/s3.js';
 import { runScheduledScan, scanSingleSource, applyStatementToSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
 import {
@@ -293,6 +308,145 @@ async function decryptSourceWebhookHeaders(source, masterSecret) {
   if (!isEncryptedSecret(source.webhook_headers)) return source;
   const dec = await decryptSecret(source.webhook_headers, masterSecret);
   return { ...source, webhook_headers: dec || null };
+}
+
+async function loadR2S3Config(env) {
+  const raw = await getSetting(env.DB, R2_CONFIG_SETTING_KEY);
+  const lastBackupAt = Number((await getSetting(env.DB, R2_LAST_BACKUP_AT_KEY)) || 0) || 0;
+  let lastStatus = null;
+  const rawStatus = await getSetting(env.DB, R2_LAST_STATUS_KEY);
+  if (rawStatus) {
+    try { lastStatus = JSON.parse(rawStatus); } catch {}
+  }
+  const empty = {
+    enabled: false,
+    endpoint: '',
+    bucket: '',
+    region: 'auto',
+    prefix: 'cake-backups/',
+    access_key_id: '',
+    secret_access_key: '',
+    backup_password: '',
+    max_backups: DEFAULT_R2_MAX_BACKUPS,
+    schedule_interval_hours: DEFAULT_R2_INTERVAL_HOURS,
+    last_backup_at: lastBackupAt,
+    last_status: lastStatus,
+  };
+  if (!raw) return empty;
+  try {
+    const parsed = JSON.parse(raw);
+    const master = await getOrInitAuthSecret(env);
+    let secretKey = String(parsed.secret_access_key || '').trim();
+    if (secretKey && isEncryptedSecret(secretKey)) {
+      secretKey = (await decryptSecret(secretKey, master)) || '';
+    }
+    let backupPwd = String(parsed.backup_password || '').trim();
+    if (backupPwd && isEncryptedSecret(backupPwd)) {
+      backupPwd = (await decryptSecret(backupPwd, master)) || '';
+    }
+    return {
+      ...empty,
+      ...parsed,
+      secret_access_key: secretKey,
+      backup_password: backupPwd,
+      max_backups: Math.max(1, Math.min(100, Number(parsed.max_backups || DEFAULT_R2_MAX_BACKUPS))),
+      schedule_interval_hours: Number(parsed.schedule_interval_hours ?? DEFAULT_R2_INTERVAL_HOURS),
+      last_backup_at: lastBackupAt,
+      last_status: lastStatus,
+    };
+  } catch {
+    return empty;
+  }
+}
+
+async function saveR2S3Config(env, cfg) {
+  const master = await getOrInitAuthSecret(env);
+  const encSecret = cfg.secret_access_key ? await encryptSecret(cfg.secret_access_key, master) : '';
+  const encPwd = cfg.backup_password ? await encryptSecret(cfg.backup_password, master) : '';
+  const stored = {
+    enabled: Boolean(cfg.enabled),
+    endpoint: cfg.endpoint || '',
+    bucket: cfg.bucket || '',
+    region: cfg.region || 'auto',
+    prefix: cfg.prefix || '',
+    access_key_id: cfg.access_key_id || '',
+    secret_access_key: encSecret,
+    backup_password: encPwd,
+    max_backups: cfg.max_backups || DEFAULT_R2_MAX_BACKUPS,
+    schedule_interval_hours: cfg.schedule_interval_hours ?? DEFAULT_R2_INTERVAL_HOURS,
+  };
+  await setSetting(env.DB, R2_CONFIG_SETTING_KEY, JSON.stringify(stored));
+}
+
+function toPublicR2Config(cfg) {
+  return {
+    enabled: Boolean(cfg.enabled),
+    endpoint: cfg.endpoint || '',
+    bucket: cfg.bucket || '',
+    region: cfg.region || 'auto',
+    prefix: cfg.prefix || '',
+    access_key_id: cfg.access_key_id || '',
+    secret_access_key_configured: Boolean(cfg.secret_access_key),
+    secret_access_key_masked: maskSecretValue(cfg.secret_access_key),
+    backup_password_configured: Boolean(cfg.backup_password),
+    max_backups: cfg.max_backups || DEFAULT_R2_MAX_BACKUPS,
+    schedule_interval_hours: cfg.schedule_interval_hours ?? DEFAULT_R2_INTERVAL_HOURS,
+    last_backup_at: Number(cfg.last_backup_at || 0),
+    last_status: cfg.last_status || null,
+  };
+}
+
+async function performR2BackupNow(env, overridePassword = '') {
+  const cfg = await loadR2S3Config(env);
+  const pwd = String(overridePassword || cfg.backup_password || '').trim();
+  if (pwd.length < 8) {
+    throw new Error('Cần cấu hình mật khẩu mã hóa bản sao lưu R2/S3 (tối thiểu 8 ký tự).');
+  }
+  const masterSecret = await getOrInitAuthSecret(env);
+  const { envelope, counts } = await createFullBackup(env.DB, pwd, { masterSecret });
+  const key = formatBackupKey(cfg.prefix || '');
+  const payloadStr = JSON.stringify(envelope);
+  const putRes = await s3PutObject(cfg, key, payloadStr, 'application/json; charset=utf-8');
+  const retention = await enforceS3Retention(cfg, cfg.max_backups || DEFAULT_R2_MAX_BACKUPS);
+  const nowSec = Math.floor(Date.now() / 1000);
+  const statusObj = {
+    ok: true,
+    at: nowSec,
+    key,
+    size_bytes: putRes.size,
+    deleted_count: retention.deletedCount,
+    kept_count: retention.keptCount,
+  };
+  await Promise.all([
+    setSetting(env.DB, R2_LAST_BACKUP_AT_KEY, String(nowSec)),
+    setSetting(env.DB, R2_LAST_STATUS_KEY, JSON.stringify(statusObj)),
+  ]);
+  return { ...statusObj, counts };
+}
+
+async function maybeRunScheduledR2Backup(env) {
+  if (!env?.DB) return null;
+  const cfg = await loadR2S3Config(env);
+  if (!cfg.enabled || !cfg.schedule_interval_hours || cfg.schedule_interval_hours <= 0) return null;
+  if (!cfg.endpoint || !cfg.bucket || !cfg.access_key_id || !cfg.secret_access_key || (cfg.backup_password || '').length < 8) {
+    return null;
+  }
+  const nowSec = Math.floor(Date.now() / 1000);
+  const intervalSec = cfg.schedule_interval_hours * 3600;
+  if (cfg.last_backup_at > 0 && (nowSec - cfg.last_backup_at) < intervalSec) {
+    return null;
+  }
+  try {
+    return await performR2BackupNow(env);
+  } catch (err) {
+    const failStatus = {
+      ok: false,
+      at: nowSec,
+      error: err instanceof Error ? err.message : String(err),
+    };
+    await setSetting(env.DB, R2_LAST_STATUS_KEY, JSON.stringify(failStatus)).catch(() => {});
+    throw err;
+  }
 }
 
 async function getShareVersion(db) {
@@ -1552,6 +1706,101 @@ export default {
           return json({ ok: true, counts });
         } catch (err) {
           return json({ error: err instanceof Error ? err.message : 'Không thể phục hồi dữ liệu.' }, Number(err?.status) || 400);
+        }
+      }
+
+      if (pathname === '/api/admin/r2-backup/config' && request.method === 'GET') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xem cấu hình R2/S3.' }, 403);
+        const cfg = await loadR2S3Config(env);
+        return json({ ok: true, config: toPublicR2Config(cfg) });
+      }
+
+      if (pathname === '/api/admin/r2-backup/config' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình R2/S3.' }, 403);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const existing = await loadR2S3Config(env);
+          const nextCfg = normalizeS3ConfigInput(body, existing);
+          await saveR2S3Config(env, nextCfg);
+          return json({ ok: true, config: toPublicR2Config({ ...nextCfg, last_backup_at: existing.last_backup_at, last_status: existing.last_status }) });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : 'Không thể lưu cấu hình R2/S3.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/admin/r2-backup/test' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền kiểm tra R2/S3.' }, 403);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const existing = await loadR2S3Config(env);
+          const testCfg = body && Object.keys(body).length > 0
+            ? normalizeS3ConfigInput({ ...body, enabled: false }, existing)
+            : existing;
+          const items = await s3ListObjects(testCfg);
+          const jsonCount = items.filter((x) => x.key.endsWith('.json')).length;
+          return json({ ok: true, total_objects: items.length, backup_count: jsonCount });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : 'Không thể kết nối tới R2/S3.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/admin/r2-backup/now' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền sao lưu R2/S3.' }, 403);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const res = await performR2BackupNow(env, body?.password || '');
+          return json(res);
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : 'Không thể sao lưu lên R2/S3.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/admin/r2-backup/list' && request.method === 'GET') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xem danh sách R2/S3.' }, 403);
+        try {
+          const cfg = await loadR2S3Config(env);
+          const items = (await s3ListObjects(cfg)).filter((x) => x.key.endsWith('.json'));
+          return json({ ok: true, items, max_backups: cfg.max_backups || DEFAULT_R2_MAX_BACKUPS });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : 'Không thể lấy danh sách R2/S3.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/admin/r2-backup/restore' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền phục hồi từ R2/S3.' }, 403);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const key = String(body?.key || '').trim();
+          const cfg = await loadR2S3Config(env);
+          const expectedPrefix = cfg.prefix || '';
+          if (!key || !key.endsWith('.json') || (expectedPrefix && !key.startsWith(expectedPrefix))) {
+            return json({ error: 'Key bản sao lưu R2/S3 không hợp lệ.' }, 400);
+          }
+          const rawText = await s3GetObject(cfg, key);
+          const envelope = JSON.parse(rawText);
+          const pwd = String(body?.password || cfg.backup_password || '');
+          const masterSecret = await getOrInitAuthSecret(env);
+          const { counts } = await restoreFullBackup(env.DB, envelope, pwd, { masterSecret });
+          return json({ ok: true, key, counts });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : 'Không thể phục hồi từ R2/S3.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/admin/r2-backup/object' && request.method === 'DELETE') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xóa bản sao lưu R2/S3.' }, 403);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const key = String(body?.key || '').trim();
+          const cfg = await loadR2S3Config(env);
+          const expectedPrefix = cfg.prefix || '';
+          if (!key || !key.endsWith('.json') || (expectedPrefix && !key.startsWith(expectedPrefix))) {
+            return json({ error: 'Key bản sao lưu R2/S3 không hợp lệ.' }, 400);
+          }
+          await s3DeleteObject(cfg, key);
+          return json({ ok: true, key });
+        } catch (err) {
+          return json({ error: err instanceof Error ? err.message : 'Không thể xóa bản sao lưu R2/S3.' }, 400);
         }
       }
 
@@ -2963,6 +3212,9 @@ export default {
       await runScheduledScan(env, {
         dueOnly: true,
         notifyCallback: (ev) => sendNotifyEvent(env, ev),
+      });
+      await maybeRunScheduledR2Backup(env).catch((err) => {
+        console.error('[R2-BACKUP] Scheduled backup error:', err?.message || err);
       });
     })());
   },

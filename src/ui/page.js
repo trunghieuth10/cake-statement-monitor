@@ -958,6 +958,86 @@ export function renderAppHtml(initialContext = {}) {
               <div id="restore-status-msg" class="hidden text-xs rounded-xl px-3 py-2"></div>
             </div>
           </div>
+
+          <!-- Sao lưu & Phục hồi qua Cloudflare R2 / S3 (Admin) -->
+          <div id="admin-r2-backup-card" class="lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+            <div class="flex flex-wrap items-start justify-between gap-2">
+              <div>
+                <h2 class="text-base font-bold text-slate-900">Sao lưu &amp; Phục hồi qua Cloudflare R2 / S3</h2>
+                <p class="text-xs text-slate-500 mt-1">Hỗ trợ Cloudflare R2, AWS S3, MinIO, Wasabi, Backblaze B2 (ký AWS SigV4 bằng Web Crypto). Tự động xóa bản cũ vượt quá giới hạn để tránh đầy bucket.</p>
+              </div>
+              <label class="inline-flex items-center gap-2 text-xs font-semibold text-slate-700 bg-slate-50 border border-slate-200 rounded-xl px-3 py-2 cursor-pointer">
+                <input id="r2-enabled" type="checkbox" class="w-4 h-4 rounded border-slate-300 text-cake-600" />
+                <span>Tự động sao lưu định kỳ</span>
+              </label>
+            </div>
+
+            <form id="r2-config-form" class="grid grid-cols-1 md:grid-cols-2 lg:grid-cols-3 gap-3.5">
+              <div class="md:col-span-2 lg:col-span-2">
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Endpoint URL (HTTPS) *</label>
+                <input id="r2-endpoint" type="url" placeholder="https://<account_id>.r2.cloudflarestorage.com" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Bucket *</label>
+                <input id="r2-bucket" type="text" placeholder="cake-backups" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Region</label>
+                <input id="r2-region" type="text" value="auto" placeholder="auto" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Thư mục / Prefix</label>
+                <input id="r2-prefix" type="text" value="cake-backups/" placeholder="cake-backups/" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Access Key ID *</label>
+                <input id="r2-access-key-id" type="text" autocomplete="off" placeholder="R2 / S3 Access Key ID" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Secret Access Key *</label>
+                <input id="r2-secret-access-key" type="password" autocomplete="new-password" placeholder="Nhập để đặt hoặc đổi key..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+                <div id="r2-secret-hint" class="hidden text-[11px] text-emerald-700 mt-0.5"></div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Mật khẩu mã hóa bản lưu (≥ 8 ký tự)</label>
+                <input id="r2-backup-password" type="password" autocomplete="new-password" placeholder="Bỏ trống nếu giữ mật khẩu đã lưu" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+                <div id="r2-pwd-hint" class="hidden text-[11px] text-emerald-700 mt-0.5"></div>
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Giới hạn số bản lưu tối đa (1–100)</label>
+                <input id="r2-max-backups" type="number" min="1" max="100" value="10" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm" />
+              </div>
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Tần suất tự động</label>
+                <select id="r2-schedule-hours" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs sm:text-sm">
+                  <option value="0">Chỉ sao lưu thủ công</option>
+                  <option value="6">Mỗi 6 giờ</option>
+                  <option value="12">Mỗi 12 giờ</option>
+                  <option value="24" selected>Mỗi 24 giờ (hàng ngày)</option>
+                  <option value="72">Mỗi 3 ngày</option>
+                  <option value="168">Mỗi 7 ngày</option>
+                </select>
+              </div>
+              <div class="md:col-span-2 lg:col-span-3 flex flex-wrap items-center gap-2 pt-1">
+                <button type="submit" id="btn-save-r2-config" class="px-4 py-2 rounded-xl bg-slate-900 hover:bg-slate-800 text-white text-xs sm:text-sm font-semibold">Lưu cấu hình R2/S3</button>
+                <button type="button" id="btn-test-r2" class="px-4 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-semibold">Kiểm tra kết nối</button>
+                <button type="button" id="btn-backup-r2-now" class="px-4 py-2 rounded-xl bg-indigo-600 hover:bg-indigo-700 text-white text-xs sm:text-sm font-semibold">Sao lưu lên R2 ngay</button>
+                <button type="button" id="btn-list-r2" class="px-4 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs sm:text-sm font-semibold">Tải danh sách bản lưu</button>
+              </div>
+            </form>
+
+            <div id="r2-status-msg" class="hidden text-xs rounded-xl px-3 py-2"></div>
+
+            <div class="border-t border-slate-200 pt-4 space-y-2.5">
+              <div class="flex flex-wrap items-center justify-between gap-2">
+                <h3 class="text-xs font-bold text-slate-800 uppercase tracking-wide">Danh sách bản sao lưu trên R2 / S3</h3>
+                <span id="r2-list-meta" class="text-[11px] text-slate-500">Chưa tải danh sách</span>
+              </div>
+              <div id="r2-backup-list" class="space-y-2 text-xs text-slate-500">
+                Bấm <strong>Tải danh sách bản lưu</strong> để xem các bản đang lưu trên R2/S3.
+              </div>
+            </div>
+          </div>
         </div>
 
       </section>
@@ -3541,6 +3621,211 @@ export function renderAppHtml(initialContext = {}) {
       }
     });
 
+    function showR2Status(msg, isError = false) {
+      const el = document.getElementById('r2-status-msg');
+      if (!el) return;
+      el.className = 'text-xs rounded-xl px-3 py-2 border ' + (isError ? 'bg-rose-50 border-rose-200 text-rose-700' : 'bg-emerald-50 border-emerald-200 text-emerald-800');
+      el.textContent = msg;
+      el.classList.remove('hidden');
+    }
+
+    function applyR2ConfigToUi(cfg) {
+      if (!cfg) return;
+      document.getElementById('r2-enabled').checked = Boolean(cfg.enabled);
+      document.getElementById('r2-endpoint').value = cfg.endpoint || '';
+      document.getElementById('r2-bucket').value = cfg.bucket || '';
+      document.getElementById('r2-region').value = cfg.region || 'auto';
+      document.getElementById('r2-prefix').value = cfg.prefix || '';
+      document.getElementById('r2-access-key-id').value = cfg.access_key_id || '';
+      document.getElementById('r2-secret-access-key').value = '';
+      document.getElementById('r2-backup-password').value = '';
+      document.getElementById('r2-max-backups').value = Number(cfg.max_backups || 10);
+      document.getElementById('r2-schedule-hours').value = String(cfg.schedule_interval_hours ?? 24);
+
+      const secHint = document.getElementById('r2-secret-hint');
+      if (secHint) {
+        if (cfg.secret_access_key_configured) {
+          secHint.textContent = 'Đã lưu: ' + (cfg.secret_access_key_masked || '••••••••') + ' (để trống nếu giữ nguyên)';
+          secHint.classList.remove('hidden');
+        } else {
+          secHint.classList.add('hidden');
+        }
+      }
+      const pwdHint = document.getElementById('r2-pwd-hint');
+      if (pwdHint) {
+        if (cfg.backup_password_configured) {
+          pwdHint.textContent = 'Đã lưu mật khẩu mã hóa (để trống nếu giữ nguyên)';
+          pwdHint.classList.remove('hidden');
+        } else {
+          pwdHint.classList.add('hidden');
+        }
+      }
+      if (cfg.last_status) {
+        const st = cfg.last_status;
+        const when = st.at ? new Date(Number(st.at) * 1000).toLocaleString('vi-VN') : '';
+        if (st.ok) {
+          const kb = ((Number(st.size_bytes || 0)) / 1024).toFixed(1);
+          showR2Status('Lần sao lưu gần nhất thành công (' + when + '): ' + (st.key || '') + ' (' + kb + ' KB, giữ ' + Number(st.kept_count || 0) + ', đã dọn ' + Number(st.deleted_count || 0) + ' bản cũ).', false);
+        } else if (st.error) {
+          showR2Status('Lần sao lưu tự động gần nhất lỗi (' + when + '): ' + st.error, true);
+        }
+      }
+    }
+
+    function collectR2FormPayload() {
+      return {
+        enabled: document.getElementById('r2-enabled').checked,
+        endpoint: document.getElementById('r2-endpoint').value.trim(),
+        bucket: document.getElementById('r2-bucket').value.trim(),
+        region: document.getElementById('r2-region').value.trim() || 'auto',
+        prefix: document.getElementById('r2-prefix').value.trim(),
+        access_key_id: document.getElementById('r2-access-key-id').value.trim(),
+        secret_access_key: document.getElementById('r2-secret-access-key').value.trim(),
+        backup_password: document.getElementById('r2-backup-password').value.trim(),
+        max_backups: Number(document.getElementById('r2-max-backups').value || 10),
+        schedule_interval_hours: Number(document.getElementById('r2-schedule-hours').value || 0),
+      };
+    }
+
+    async function loadR2BackupConfig() {
+      if (ROLE !== 'admin') return;
+      const res = await api('/api/admin/r2-backup/config');
+      applyR2ConfigToUi(res.config);
+    }
+
+    async function loadR2BackupList() {
+      if (ROLE !== 'admin') return;
+      const listEl = document.getElementById('r2-backup-list');
+      const metaEl = document.getElementById('r2-list-meta');
+      if (!listEl || !metaEl) return;
+      metaEl.textContent = 'Đang tải...';
+      try {
+        const res = await api('/api/admin/r2-backup/list');
+        const items = Array.isArray(res.items) ? res.items : [];
+        metaEl.textContent = items.length + ' / giới hạn ' + Number(res.max_backups || 10) + ' bản';
+        if (!items.length) {
+          listEl.innerHTML = '<div class="text-slate-400">Chưa có bản sao lưu nào trên R2/S3.</div>';
+          return;
+        }
+        listEl.innerHTML = items.map((it) => {
+          const kb = ((Number(it.size || 0)) / 1024).toFixed(1);
+          const dt = it.last_modified ? new Date(it.last_modified).toLocaleString('vi-VN') : '';
+          return '<div class="flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2 p-2.5 rounded-xl border border-slate-200 bg-slate-50">' +
+            '<div class="min-w-0">' +
+            '<div class="font-semibold text-slate-800 truncate">' + esc(it.name || it.key) + '</div>' +
+            '<div class="text-[11px] text-slate-500">' + esc(dt) + ' • ' + kb + ' KB</div>' +
+            '</div>' +
+            '<div class="flex items-center gap-1.5 shrink-0">' +
+            '<button type="button" data-action="r2-restore" data-key="' + esc(it.key) + '" class="px-2.5 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-amber-800 text-[11px] font-semibold">Phục hồi</button>' +
+            '<button type="button" data-action="r2-delete" data-key="' + esc(it.key) + '" class="px-2.5 py-1 rounded-lg border border-rose-200 bg-white hover:bg-rose-50 text-rose-600 text-[11px] font-semibold">Xóa</button>' +
+            '</div></div>';
+        }).join('');
+      } catch (err) {
+        metaEl.textContent = 'Lỗi tải danh sách';
+        listEl.innerHTML = '<div class="text-rose-600">' + esc(err.message || 'Không thể tải danh sách.') + '</div>';
+      }
+    }
+
+    window.restoreFromR2Key = async (key) => {
+      if (!key) return;
+      if (!confirm('Phục hồi dữ liệu từ bản R2/S3 "' + key + '"? Toàn bộ dữ liệu hiện tại sẽ bị ghi đè!')) return;
+      const customPwd = prompt('Nhập mật khẩu giải mã bản sao lưu (để trống để dùng mật khẩu R2 đã lưu):', '');
+      if (customPwd === null) return;
+      try {
+        const res = await api('/api/admin/r2-backup/restore', {
+          method: 'POST',
+          timeoutMs: 60000,
+          body: JSON.stringify({ key, password: customPwd.trim() || undefined }),
+        });
+        const c = res.counts || {};
+        showR2Status('Phục hồi thành công từ "' + key + '": ' + (c.cake_sources || 0) + ' quỹ, ' + (c.transactions || 0) + ' giao dịch.', false);
+        toast('Đã phục hồi dữ liệu từ R2/S3!');
+        await Promise.all([loadSources(), loadDashboard()]);
+      } catch (err) {
+        showR2Status(err.message || 'Phục hồi từ R2/S3 thất bại.', true);
+        toast(err.message, true);
+      }
+    };
+
+    window.deleteR2BackupKey = async (key) => {
+      if (!key) return;
+      if (!confirm('Xóa bản sao lưu "' + key + '" trên R2/S3?')) return;
+      try {
+        await api('/api/admin/r2-backup/object', {
+          method: 'DELETE',
+          body: JSON.stringify({ key }),
+        });
+        toast('Đã xóa bản sao lưu trên R2/S3.');
+        await loadR2BackupList();
+      } catch (err) {
+        toast(err.message, true);
+      }
+    };
+
+    document.getElementById('r2-config-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const btn = document.getElementById('btn-save-r2-config');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/admin/r2-backup/config', {
+          method: 'POST',
+          body: JSON.stringify(collectR2FormPayload()),
+        });
+        applyR2ConfigToUi(res.config);
+        showR2Status('Đã lưu cấu hình R2/S3 thành công.', false);
+        toast('Đã lưu cấu hình R2/S3!');
+      } catch (err) {
+        showR2Status(err.message || 'Không thể lưu cấu hình R2/S3.', true);
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-test-r2')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-test-r2');
+      btn.disabled = true;
+      try {
+        const res = await api('/api/admin/r2-backup/test', {
+          method: 'POST',
+          body: JSON.stringify(collectR2FormPayload()),
+        });
+        showR2Status('Kết nối R2/S3 thành công! Hiện có ' + Number(res.backup_count || 0) + ' bản sao lưu .json.', false);
+        toast('Kết nối R2/S3 OK!');
+      } catch (err) {
+        showR2Status(err.message || 'Không thể kết nối R2/S3.', true);
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+      }
+    });
+
+    document.getElementById('btn-backup-r2-now')?.addEventListener('click', async () => {
+      const btn = document.getElementById('btn-backup-r2-now');
+      btn.disabled = true;
+      btn.textContent = 'Đang sao lưu...';
+      try {
+        const pwdInput = document.getElementById('r2-backup-password').value.trim();
+        const res = await api('/api/admin/r2-backup/now', {
+          method: 'POST',
+          timeoutMs: 60000,
+          body: JSON.stringify({ password: pwdInput || undefined }),
+        });
+        const kb = ((Number(res.size_bytes || 0)) / 1024).toFixed(1);
+        showR2Status('Đã sao lưu lên R2/S3: ' + (res.key || '') + ' (' + kb + ' KB, giữ ' + Number(res.kept_count || 0) + ', đã dọn ' + Number(res.deleted_count || 0) + ' bản cũ).', false);
+        toast('Đã sao lưu lên R2/S3 thành công!');
+        await loadR2BackupList();
+      } catch (err) {
+        showR2Status(err.message || 'Sao lưu lên R2/S3 thất bại.', true);
+        toast(err.message, true);
+      } finally {
+        btn.disabled = false;
+        btn.textContent = 'Sao lưu lên R2 ngay';
+      }
+    });
+
+    document.getElementById('btn-list-r2')?.addEventListener('click', () => loadR2BackupList());
+
     document.getElementById('btn-restore-backup').addEventListener('click', async () => {
       const btn = document.getElementById('btn-restore-backup');
       const statusEl = document.getElementById('restore-status-msg');
@@ -3958,6 +4243,10 @@ export function renderAppHtml(initialContext = {}) {
             if (!state.tabLoaded.adminPasskeys) {
               state.tabLoaded.adminPasskeys = true;
               loadAdminPasskeys().catch(() => { state.tabLoaded.adminPasskeys = false; });
+            }
+            if (!state.tabLoaded.adminR2Backup) {
+              state.tabLoaded.adminR2Backup = true;
+              loadR2BackupConfig().catch(() => { state.tabLoaded.adminR2Backup = false; });
             }
           } else if (target === 'admin-logs') {
             loadAdminLogs().catch(() => {});
@@ -6341,6 +6630,8 @@ export function renderAppHtml(initialContext = {}) {
       const id = btn.getAttribute('data-id') || '';
       if (act === 'quick-fund') return selectQuickFund(btn.getAttribute('data-fund') || 'all');
       if (act === 'delete-passkey') return window.deleteAdminPasskeyItem && window.deleteAdminPasskeyItem(id);
+      if (act === 'r2-restore') return window.restoreFromR2Key && window.restoreFromR2Key(btn.getAttribute('data-key') || '');
+      if (act === 'r2-delete') return window.deleteR2BackupKey && window.deleteR2BackupKey(btn.getAttribute('data-key') || '');
       if (act === 'revoke-session') return window.revokeAdminSessionItem && window.revokeAdminSessionItem(id);
       if (act === 'share-announce') return window.openShareAnnounceModal && window.openShareAnnounceModal(id);
       if (act === 'share-copy') return window.copyShareUrl && window.copyShareUrl(btn.getAttribute('data-url') || '');

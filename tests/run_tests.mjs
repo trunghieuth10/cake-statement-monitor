@@ -3709,6 +3709,93 @@ test('88) Quét bằng trình duyệt: CSP mở gw.cake.vn, normalizeGatewayPayl
   assert.ok(html.includes('maybeAutoBrowserScan'));
 });
 
+test('89) Sao lưu R2/S3: SigV4 Web Crypto, validate chống SSRF, parse XML, giới hạn max_backups và UI cấu hình', async () => {
+  const {
+    validateS3Endpoint,
+    normalizeS3Prefix,
+    normalizeS3ConfigInput,
+    signS3Request,
+    parseS3ListXml,
+    enforceS3Retention,
+  } = await import('../src/db/s3.js');
+
+  assert.equal(validateS3Endpoint('https://abc123.r2.cloudflarestorage.com/'), 'https://abc123.r2.cloudflarestorage.com');
+  assert.throws(() => validateS3Endpoint('http://abc123.r2.cloudflarestorage.com'), /https/);
+  assert.throws(() => validateS3Endpoint('https://user:pass@s3.amazonaws.com'), /userinfo/);
+  assert.throws(() => validateS3Endpoint('https://127.0.0.1:9000'), /nội bộ/);
+
+  assert.equal(normalizeS3Prefix('/cake-backups//'), 'cake-backups/');
+  assert.throws(() => normalizeS3Prefix('../evil'), /\.\./);
+
+  const cfg = normalizeS3ConfigInput(
+    {
+      enabled: true,
+      endpoint: 'https://abc123.r2.cloudflarestorage.com',
+      bucket: 'my-cake-backups',
+      access_key_id: 'AKIAEXAMPLE',
+      max_backups: 999,
+    },
+    {
+      secret_access_key: 'EXISTING_SECRET',
+      backup_password: 'ExistingPassword123',
+    }
+  );
+  assert.equal(cfg.max_backups, 100, 'max_backups phải bị giới hạn tối đa 100');
+  assert.equal(cfg.secret_access_key, 'EXISTING_SECRET', 'Để trống phải giữ lại secret cũ');
+  assert.equal(cfg.backup_password, 'ExistingPassword123', 'Để trống phải giữ lại mật khẩu backup cũ');
+
+  const signed = await signS3Request({
+    method: 'PUT',
+    url: 'https://abc123.r2.cloudflarestorage.com/my-cake-backups/cake-backups/test.json',
+    region: 'auto',
+    accessKeyId: 'AKIAEXAMPLE',
+    secretAccessKey: 'SECRETEXAMPLE',
+    bodyBytes: new TextEncoder().encode('{"ok":true}'),
+    contentType: 'application/json',
+    date: new Date('2026-12-24T08:00:00Z'),
+  });
+  assert.match(signed.headers.Authorization, /^AWS4-HMAC-SHA256 Credential=AKIAEXAMPLE\/20261224\/auto\/s3\/aws4_request, SignedHeaders=content-type;host;x-amz-content-sha256;x-amz-date, Signature=[0-9a-f]{64}$/);
+  assert.equal(signed.headers['x-amz-date'], '20261224T080000Z');
+
+  const sampleXml = `<?xml version="1.0" encoding="UTF-8"?>
+    <ListBucketResult>
+      <Contents><Key>cake-backups/old.json</Key><LastModified>2026-12-20T00:00:00.000Z</LastModified><Size>100</Size></Contents>
+      <Contents><Key>cake-backups/new.json</Key><LastModified>2026-12-24T00:00:00.000Z</LastModified><Size>300</Size></Contents>
+      <Contents><Key>cake-backups/mid.json</Key><LastModified>2026-12-22T00:00:00.000Z</LastModified><Size>200</Size></Contents>
+    </ListBucketResult>`;
+  const parsed = parseS3ListXml(sampleXml);
+  assert.deepEqual(parsed.map((x) => x.name), ['new.json', 'mid.json', 'old.json']);
+
+  const origFetch = globalThis.fetch;
+  const deletedUrls = [];
+  globalThis.fetch = async (url, init) => {
+    if (init?.method === 'DELETE') {
+      deletedUrls.push(String(url));
+      return new Response(null, { status: 204 });
+    }
+    return new Response(sampleXml, { status: 200 });
+  };
+  try {
+    const ret = await enforceS3Retention(cfg, 2);
+    assert.equal(ret.totalFound, 3);
+    assert.equal(ret.keptCount, 2);
+    assert.equal(ret.deletedCount, 1);
+    assert.ok(deletedUrls[0].endsWith('/cake-backups/old.json'), 'Phải xóa đúng bản cũ nhất vượt giới hạn');
+  } finally {
+    globalThis.fetch = origFetch;
+  }
+
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce89' });
+  assert.ok(html.includes('id="admin-r2-backup-card"'));
+  assert.ok(html.includes('id="r2-max-backups"'));
+  assert.ok(html.includes('/api/admin/r2-backup/config'));
+  assert.ok(html.includes('/api/admin/r2-backup/now'));
+  assert.ok(html.includes('/api/admin/r2-backup/restore'));
+  assert.ok(html.includes('data-action="r2-restore"'));
+  assert.ok(html.includes('data-action="r2-delete"'));
+});
+
+
 
 
 
