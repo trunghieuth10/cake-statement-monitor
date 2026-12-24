@@ -3294,16 +3294,16 @@ test('81) Logout ẩn vòng tròn & ngăn kéo job (không dừng/xóa job đang
   assert.ok(!logoutBlock.includes('state.jobs = []'), 'logout không được xóa danh sách job đang chạy');
 });
 
-test('82) fetchCakeStatement fallback trang 1 từ HTML sang Gateway JSON (không gửi next_page=null) và báo rõ lỗi khi cả hai thất bại', async () => {
+test('82) fetchCakeStatement fallback trang 1 từ HTML sang Gateway JSON (offset 0, Sec-Fetch headers) và báo rõ lỗi khi cả hai thất bại', async () => {
   const { fetchCakeStatement } = await import('../src/cake/parser.js');
   const origFetch = globalThis.fetch;
 
   try {
     // 1. HTML 200 thiếu initial-statement-data (SPA shell) -> fallback gw.cake.vn JSON thành công
-    const calledUrls = [];
-    globalThis.fetch = async (url) => {
+    const calls = [];
+    globalThis.fetch = async (url, init) => {
       const u = String(url);
-      calledUrls.push(u);
+      calls.push({ url: u, headers: init?.headers || {} });
       if (u.includes('statement.cake.vn/view')) {
         return new Response('<!doctype html><html><head><title>Cake Statement</title></head><body><div id="app"></div></body></html>', {
           status: 200,
@@ -3325,9 +3325,16 @@ test('82) fetchCakeStatement fallback trang 1 từ HTML sang Gateway JSON (khôn
     };
 
     const okRes = await fetchCakeStatement('AbCdEfGh1234567890', { maxPages: 1, maxRetries: 1, retryDelayMs: 5 });
-    assert.equal(calledUrls.length, 2);
-    assert.ok(calledUrls[1].includes('gw.cake.vn/public/user-group-account/statement'));
-    assert.equal(new URL(calledUrls[1]).searchParams.has('next_page'), false, 'Trang 1 fallback không được gửi next_page=null');
+    assert.equal(calls.length, 2);
+    assert.ok(calls[1].url.includes('gw.cake.vn/public/user-group-account/statement'));
+    assert.equal(
+      new URL(calls[1].url).searchParams.get('next_page'),
+      'eyJtYW1idSI6eyIwIjp7ImxpbWl0IjoxNSwib2Zmc2V0IjowLCJ0b3RhbF9pdGVtIjowfX19',
+      'Trang 1 fallback phải gửi cursor offset 0, limit 15'
+    );
+    assert.equal(calls[1].headers['Sec-Fetch-Dest'], 'empty');
+    assert.equal(calls[1].headers['Sec-Fetch-Mode'], 'cors');
+    assert.equal(calls[1].headers['Sec-Fetch-Site'], 'same-site');
     assert.equal(okRes.groupInfo?.owner_name, 'Quỹ Em bé');
     assert.equal(okRes.transactions.length, 1);
     assert.equal(okRes.nextCursor, 'cursor_2');

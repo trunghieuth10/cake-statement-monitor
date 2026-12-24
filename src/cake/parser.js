@@ -2,6 +2,9 @@
 
 const CAKE_STATEMENT_ORIGIN = 'https://statement.cake.vn';
 const CAKE_GW_ENDPOINT = 'https://gw.cake.vn/public/user-group-account/statement';
+// Base64 of {"mambu":{"0":{"limit":15,"offset":0,"total_item":0}}}
+const CAKE_INITIAL_NEXT_PAGE =
+  'eyJtYW1idSI6eyIwIjp7ImxpbWl0IjoxNSwib2Zmc2V0IjowLCJ0b3RhbF9pdGVtIjowfX19';
 const ENCODED_ID_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
 const INITIAL_DATA_SCRIPT_REGEX =
   /<script\b[^>]*\bid=["']initial-statement-data["'][^>]*>([\s\S]*?)<\/script>/i;
@@ -328,6 +331,9 @@ async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
       Accept: 'application/json',
       Origin: CAKE_STATEMENT_ORIGIN,
       Referer: `${CAKE_STATEMENT_ORIGIN}/`,
+      'Sec-Fetch-Dest': 'empty',
+      'Sec-Fetch-Mode': 'cors',
+      'Sec-Fetch-Site': 'same-site',
     },
     redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
@@ -339,15 +345,16 @@ async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
     err.retryable = false;
     throw err;
   }
+  const contentType = res.headers?.get?.('content-type') || '';
+  const rawText = await res.text();
   if (!res.ok) {
+    const diag = describeResponseDiagnostic(rawText, { status: res.status, contentType });
     throw makeHttpError(
-      `Cake Gateway HTTP ${res.status} ${nextPage ? 'ở next_page' : 'khi tải trang đầu'}.`,
+      `Cake Gateway HTTP ${res.status} ${nextPage && nextPage !== CAKE_INITIAL_NEXT_PAGE ? 'ở next_page' : 'khi tải trang đầu'} (${diag}).`,
       res.status
     );
   }
 
-  const contentType = res.headers?.get?.('content-type') || '';
-  const rawText = await res.text();
   let json;
   try {
     json = JSON.parse(rawText);
@@ -374,7 +381,7 @@ async function fetchNextGatewayPage(encodedId, nextPage, timeoutMs) {
 
 /**
  * Cào sao kê Cake:
- * - Trang 1 ưu tiên lấy từ HTML initial-statement-data; nếu HTML lỗi cấu trúc hoặc 403 thì tự động fallback sang Gateway JSON.
+ * - Trang 1 ưu tiên lấy từ HTML initial-statement-data; nếu HTML lỗi cấu trúc hoặc 403 thì tự động fallback sang Gateway JSON (offset 0, limit 15).
  * - Các trang sau lặp qua `next_page` tối đa `maxPages`.
  * - Dừng sớm ngay khi gặp giao dịch đã tồn tại trong `stopOnHashes`.
  */
@@ -419,7 +426,7 @@ export async function fetchCakeStatement(encodedIdOrUrl, options = {}) {
       if (pagesFetched === 0 && !startCursor && err?.fallbackToGateway) {
         try {
           pageData = await fetchWithRetry(
-            () => fetchNextGatewayPage(encodedId, null, timeoutMs),
+            () => fetchNextGatewayPage(encodedId, CAKE_INITIAL_NEXT_PAGE, timeoutMs),
             { maxRetries, retryDelayMs }
           );
         } catch (gwErr) {
