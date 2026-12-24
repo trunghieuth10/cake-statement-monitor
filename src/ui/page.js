@@ -139,6 +139,9 @@ export function renderAppHtml(initialContext = {}) {
             <button id="btn-scan-all" type="button" class="inline-flex items-center gap-1.5 px-3.5 py-2 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-xs sm:text-sm font-semibold transition shadow-sm">
               Quét ngay
             </button>
+            <button id="btn-open-account" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-slate-50 text-slate-700 text-xs sm:text-sm font-medium transition">
+              Tài khoản
+            </button>
             <button id="btn-logout" type="button" class="inline-flex items-center gap-1.5 px-3 py-2 rounded-xl border border-slate-200 bg-white hover:bg-rose-50 hover:text-rose-600 hover:border-rose-200 text-slate-600 text-xs sm:text-sm font-medium transition">
               Đăng xuất
             </button>
@@ -423,16 +426,21 @@ export function renderAppHtml(initialContext = {}) {
               <tbody id="tx-tbody" class="divide-y divide-slate-100"></tbody>
             </table>
           </div>
+          <div id="tx-scroll-sentinel" class="h-1 w-full"></div>
           <div class="px-4 py-3 sm:px-5 border-t border-slate-200 bg-slate-50 flex flex-wrap items-center justify-between gap-2 text-xs">
             <div class="flex items-center gap-2">
-              <span id="tx-page-info">Trang 1 / 1</span>
-              <select id="tx-page-size" title="Số dòng mỗi trang" class="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 font-medium">
+              <span id="tx-page-info">Đang hiển thị 0 / 0 giao dịch</span>
+              <select id="tx-page-size" title="Số dòng mỗi lần tải" class="rounded-lg border border-slate-200 bg-white px-2 py-1 text-xs text-slate-700 font-medium">
                 ${(Array.isArray(initialContext?.pageSizeOptions) && initialContext.pageSizeOptions.length ? initialContext.pageSizeOptions : [20, 50, 100])
-                  .map((n) => `<option value="${Number(n)}">${Number(n)} dòng / trang</option>`)
+                  .map((n) => `<option value="${Number(n)}">${Number(n)} dòng / lần</option>`)
                   .join('')}
               </select>
             </div>
-            <div class="flex gap-2">
+            <div class="flex items-center gap-2">
+              <button id="btn-load-more-tx" type="button" class="hidden px-3.5 py-1.5 rounded-lg border border-cake-200 bg-cake-50 hover:bg-cake-100 text-cake-700 font-semibold disabled:opacity-50">Tải thêm giao dịch</button>
+              <span id="tx-all-loaded" class="hidden text-[11px] text-slate-400">Đã tải hết</span>
+            </div>
+            <div class="hidden">
               <button id="btn-prev-page" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-40">Trước</button>
               <button id="btn-next-page" type="button" class="px-3 py-1.5 rounded-lg border border-slate-200 bg-white disabled:opacity-40">Sau</button>
             </div>
@@ -719,6 +727,7 @@ export function renderAppHtml(initialContext = {}) {
               <table class="min-w-full text-xs text-left">
                 <thead class="bg-slate-50 text-slate-500 border-b border-slate-100">
                   <tr>
+                    <th class="px-3 py-2 font-semibold">Tài khoản</th>
                     <th class="px-3 py-2 font-semibold">Thiết bị / Trình duyệt</th>
                     <th class="px-3 py-2 font-semibold">Phương thức</th>
                     <th class="px-3 py-2 font-semibold">Địa chỉ IP</th>
@@ -734,8 +743,16 @@ export function renderAppHtml(initialContext = {}) {
       </section>
 
       <!-- TAB 5: CÀI ĐẶT CHUNG (ADMIN) -->
-      <section id="tab-admin-settings" class="hidden grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
-        <div class="lg:col-span-5 space-y-6">
+      <section id="tab-admin-settings" class="hidden space-y-5">
+        <div class="bg-white border border-slate-200 rounded-2xl p-2 flex flex-wrap gap-1.5" role="tablist" aria-label="Nhóm cài đặt">
+          <button type="button" data-settings-tab="general" class="settings-subtab-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold bg-slate-900 text-white transition">Chung</button>
+          <button type="button" data-settings-tab="security" class="settings-subtab-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-600 hover:bg-slate-100 transition">Bảo mật &amp; Phiên</button>
+          <button type="button" data-settings-tab="backup" class="settings-subtab-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-600 hover:bg-slate-100 transition">Sao lưu &amp; R2</button>
+          <button type="button" data-settings-tab="system" class="settings-subtab-btn px-3.5 py-2 rounded-xl text-xs sm:text-sm font-semibold text-slate-600 hover:bg-slate-100 transition">Hệ thống</button>
+        </div>
+
+        <div class="grid grid-cols-1 lg:grid-cols-12 gap-6 items-start">
+        <div data-settings-group="security" class="hidden lg:col-span-12 grid grid-cols-1 lg:grid-cols-2 gap-6 items-start">
           <!-- Đăng nhập quản trị & Passkey -->
           <div id="admin-passkey-card" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
             <div class="space-y-2">
@@ -784,11 +801,40 @@ export function renderAppHtml(initialContext = {}) {
               </button>
             </form>
           </div>
+
+          <!-- Cấu hình thời gian hết hạn phiên (Session Idle Timeout) -->
+          <div id="admin-session-policy-card" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
+            <div>
+              <h2 class="text-base font-bold text-slate-900">Thời gian hết hạn phiên (Idle Timeout)</h2>
+              <p class="text-xs text-slate-500 mt-1">Áp dụng cho mọi phiên đăng nhập (Admin &amp; User). Chọn <strong>Không giới hạn</strong> nếu không muốn tự đăng xuất khi treo máy.</p>
+            </div>
+            <form id="session-policy-form" class="space-y-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Chế độ hết hạn không hoạt động</label>
+                <select id="setting-session-timeout-preset" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-sm">
+                  <option value="5">5 phút (mặc định)</option>
+                  <option value="15">15 phút</option>
+                  <option value="30">30 phút</option>
+                  <option value="60">60 phút (1 giờ)</option>
+                  <option value="1440">24 giờ (1 ngày)</option>
+                  <option value="0">Không giới hạn</option>
+                  <option value="custom">Tùy chỉnh (phút)</option>
+                </select>
+              </div>
+              <div id="setting-session-timeout-custom-wrap" class="hidden">
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Số phút tùy chỉnh (1–10080, nhập 0 = Không giới hạn)</label>
+                <input id="setting-session-timeout-minutes" type="number" min="0" max="10080" value="5" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm tabular-nums" />
+              </div>
+              <button type="submit" id="btn-save-session-policy" class="w-full py-2.5 px-4 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold transition">
+                Lưu thời gian hết hạn phiên
+              </button>
+            </form>
+          </div>
         </div>
 
-        <div class="lg:col-span-7 space-y-6">
+        <div class="lg:col-span-12 space-y-6">
           <!-- Tên phần mềm (Thương hiệu giao diện) -->
-          <div class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
+          <div data-settings-group="general" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
             <div>
               <h2 class="text-base font-bold text-slate-900">Tên phần mềm (Giao diện)</h2>
               <p class="text-xs text-slate-500 mt-1">Tùy chỉnh tên hiển thị trên tiêu đề trình duyệt, trang đăng nhập, thanh tiêu đề và tin nhắn hướng dẫn của Bot Telegram.</p>
@@ -806,7 +852,7 @@ export function renderAppHtml(initialContext = {}) {
           </div>
 
           <!-- Hiển thị bảng giao dịch -->
-          <div class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
+          <div data-settings-group="general" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
             <div>
               <h2 class="text-base font-bold text-slate-900">Hiển thị bảng giao dịch</h2>
               <p class="text-xs text-slate-500 mt-1">Cấu hình các mức số dòng được phép chọn khi mở rộng bảng giao dịch và mức mặc định khi mở trang.</p>
@@ -845,7 +891,7 @@ export function renderAppHtml(initialContext = {}) {
           </div>
 
           <!-- Giới hạn tên miền -->
-          <div class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
+          <div data-settings-group="general" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
             <div>
               <h2 class="text-base font-bold text-slate-900">Tên miền được phép truy cập</h2>
               <p class="text-xs text-slate-500 mt-1">Hỗ trợ nhiều tên miền (cách nhau bằng dấu phẩy hoặc xuống dòng). Tên miền đầu tiên là tên miền chính dùng cho Telegram Webhook. Để trống để tắt giới hạn.</p>
@@ -863,7 +909,7 @@ export function renderAppHtml(initialContext = {}) {
           </div>
 
           <!-- Cấu hình Retry lỗi & Lưu trữ Log -->
-          <div class="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+          <div data-settings-group="system" class="hidden bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
             <div>
               <h2 class="text-base font-bold text-slate-900">Cấu hình Retry lỗi &amp; Lưu trữ Log</h2>
               <p class="text-xs text-slate-500 mt-1">Điều chỉnh số lần quét lỗi liên tiếp trước khi hệ thống tự tạm dừng quỹ &amp; báo Telegram, đồng thời tự động dọn log quét cũ trong D1.</p>
@@ -898,7 +944,7 @@ export function renderAppHtml(initialContext = {}) {
           </div>
 
           <!-- Webhook nội bộ (Cloudflare Service Binding) -->
-          <div id="admin-internal-webhook-card" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
+          <div id="admin-internal-webhook-card" data-settings-group="system" class="hidden bg-white border border-slate-200 rounded-2xl p-6 space-y-4">
             <div>
               <h2 class="text-base font-bold text-slate-900">Webhook nội bộ (Cloudflare Service Binding)</h2>
               <p class="text-xs text-slate-500 mt-1">
@@ -923,7 +969,7 @@ export function renderAppHtml(initialContext = {}) {
           </div>
 
           <!-- Sao lưu & Phục hồi dữ liệu (Admin) -->
-          <div id="admin-backup-card" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+          <div id="admin-backup-card" data-settings-group="backup" class="hidden bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
             <div>
               <h2 class="text-base font-bold text-slate-900">Sao lưu &amp; Phục hồi dữ liệu</h2>
               <p class="text-xs text-slate-500 mt-1">Xuất toàn bộ cấu hình, quỹ, giao dịch, người dùng, link chia sẻ và Passkey ra tệp <code>.json</code>. Khuyến nghị nhập mật khẩu để mã hóa AES-256-GCM.</p>
@@ -960,7 +1006,7 @@ export function renderAppHtml(initialContext = {}) {
           </div>
 
           <!-- Sao lưu & Phục hồi qua Cloudflare R2 / S3 (Admin) -->
-          <div id="admin-r2-backup-card" class="lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
+          <div id="admin-r2-backup-card" data-settings-group="backup" class="hidden lg:col-span-12 bg-white border border-slate-200 rounded-2xl p-6 space-y-5">
             <div class="flex flex-wrap items-start justify-between gap-2">
               <div>
                 <h2 class="text-base font-bold text-slate-900">Sao lưu &amp; Phục hồi qua Cloudflare R2 / S3</h2>
@@ -1038,6 +1084,7 @@ export function renderAppHtml(initialContext = {}) {
               </div>
             </div>
           </div>
+        </div>
         </div>
 
       </section>
@@ -1564,6 +1611,54 @@ export function renderAppHtml(initialContext = {}) {
   </div>
 
   <!-- Modal: Import Historical Transactions -->
+  <div id="my-account-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+    <div class="bg-white rounded-2xl border border-slate-200 shadow-2xl w-full max-w-lg max-h-[90vh] flex flex-col overflow-hidden">
+      <div class="flex items-start justify-between gap-3 px-5 py-4 border-b border-slate-100">
+        <div>
+          <h3 class="text-base font-bold text-slate-900">Tài khoản &amp; Phiên đăng nhập</h3>
+          <p id="my-account-subtitle" class="text-xs text-slate-500 mt-0.5">Đang tải thông tin...</p>
+        </div>
+        <button id="btn-close-account-modal" type="button" class="text-slate-400 hover:text-slate-700 text-lg leading-none px-1">&times;</button>
+      </div>
+      <div class="p-5 overflow-y-auto space-y-5">
+        <div class="space-y-2.5">
+          <h4 class="text-sm font-bold text-slate-900">Đổi / Đặt mật khẩu</h4>
+          <p id="my-pw-hint" class="text-xs text-slate-500">Đổi mật khẩu sẽ tự đăng xuất các thiết bị khác.</p>
+          <form id="my-password-form" class="space-y-3">
+            <div id="my-pw-current-wrap">
+              <label for="my-pw-current" class="block text-xs font-medium text-slate-700 mb-1">Mật khẩu hiện tại</label>
+              <input id="my-pw-current" type="password" autocomplete="current-password" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm focus:bg-white focus:border-cake-500 outline-none" />
+            </div>
+            <div>
+              <label for="my-pw-new" class="block text-xs font-medium text-slate-700 mb-1">Mật khẩu mới</label>
+              <input id="my-pw-new" type="password" required minlength="6" maxlength="128" autocomplete="new-password" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm focus:bg-white focus:border-cake-500 outline-none" />
+            </div>
+            <div>
+              <label for="my-pw-confirm" class="block text-xs font-medium text-slate-700 mb-1">Xác nhận mật khẩu mới</label>
+              <input id="my-pw-confirm" type="password" required minlength="6" maxlength="128" autocomplete="new-password" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm focus:bg-white focus:border-cake-500 outline-none" />
+            </div>
+            <button id="btn-my-change-password" type="submit" class="w-full sm:w-auto px-4 py-2 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold transition">
+              Cập nhật mật khẩu
+            </button>
+          </form>
+        </div>
+
+        <div class="pt-4 border-t border-slate-100 space-y-2.5">
+          <div class="flex items-center justify-between gap-2 flex-wrap">
+            <div>
+              <h4 class="text-sm font-bold text-slate-900">Phiên đăng nhập của tôi</h4>
+              <p id="my-sessions-timeout-hint" class="text-[11px] text-slate-500">Hết hạn sau: ...</p>
+            </div>
+            <button id="btn-my-revoke-other-sessions" type="button" class="px-3 py-1.5 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-rose-700 text-xs font-semibold">
+              Đăng xuất thiết bị khác
+            </button>
+          </div>
+          <div id="my-sessions-list" class="space-y-2"></div>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <div id="tx-import-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
     <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
       <div class="flex items-center justify-between mb-4">
@@ -1680,6 +1775,9 @@ export function renderAppHtml(initialContext = {}) {
         return opts.includes(d) ? d : opts[0];
       })(),
       totalPages: 1,
+      txLoadingMore: false,
+      txTotal: 0,
+      sessionIdleTimeoutMinutes: Number.isFinite(Number(INITIAL_CONTEXT.sessionIdleTimeoutMinutes)) ? Math.max(0, Math.round(Number(INITIAL_CONTEXT.sessionIdleTimeoutMinutes))) : 5,
       doughnutMode: 'expense',
       cashflowChart: null,
       partnersChart: null,
@@ -2148,6 +2246,7 @@ export function renderAppHtml(initialContext = {}) {
       const badge = document.getElementById('header-chat-badge');
       const settingsTabBtn = document.querySelector('[data-tab="settings"]');
       const openShareBtn = document.getElementById('btn-open-share');
+      const openAccountBtn = document.getElementById('btn-open-account');
       const adminTabBtns = document.querySelectorAll('.admin-only-tab');
       const scanAllBtn = document.getElementById('btn-scan-all');
       const logoutBtn = document.getElementById('btn-logout');
@@ -2157,6 +2256,7 @@ export function renderAppHtml(initialContext = {}) {
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200';
         settingsTabBtn.classList.add('hidden');
         openShareBtn.classList.add('hidden');
+        if (openAccountBtn) openAccountBtn.classList.add('hidden');
         adminTabBtns.forEach(b => b.classList.add('hidden'));
         scanAllBtn.classList.add('hidden');
         logoutBtn.classList.add('hidden');
@@ -2177,6 +2277,7 @@ export function renderAppHtml(initialContext = {}) {
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-semibold bg-amber-50 text-amber-700 border border-amber-200';
         settingsTabBtn.classList.remove('hidden');
         openShareBtn.classList.remove('hidden');
+        if (openAccountBtn) openAccountBtn.classList.remove('hidden');
         adminTabBtns.forEach(b => b.classList.remove('hidden'));
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
@@ -2217,6 +2318,7 @@ export function renderAppHtml(initialContext = {}) {
         badge.className = 'px-2 py-0.5 rounded-full text-xs font-medium bg-indigo-50 text-indigo-700 border border-indigo-100';
         settingsTabBtn.classList.remove('hidden');
         openShareBtn.classList.remove('hidden');
+        if (openAccountBtn) openAccountBtn.classList.remove('hidden');
         adminTabBtns.forEach(b => b.classList.add('hidden'));
         scanAllBtn.classList.remove('hidden');
         logoutBtn.classList.remove('hidden');
@@ -2244,16 +2346,32 @@ export function renderAppHtml(initialContext = {}) {
         document.getElementById('btn-revoke-share').classList.add('hidden');
       }
       resetIdleTimer();
-      Promise.all([loadSources(), loadDashboard()]).catch(() => {});
+      const tasks = [loadSources(), loadDashboard()];
+      if (ROLE !== 'viewer' && TOKEN) {
+        tasks.push(
+          api('/api/me/account').then((acct) => {
+            if (acct && Number.isFinite(Number(acct.session_idle_timeout_minutes))) {
+              state.sessionIdleTimeoutMinutes = Math.max(0, Math.round(Number(acct.session_idle_timeout_minutes)));
+              resetIdleTimer();
+            }
+          }).catch(() => {})
+        );
+      }
+      Promise.all(tasks).catch(() => {});
     }
 
     let idleTimer = null;
     function resetIdleTimer() {
-      if (idleTimer) clearTimeout(idleTimer);
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
       if (!TOKEN || ROLE === 'viewer') return;
+      const mins = Number(state.sessionIdleTimeoutMinutes);
+      if (!Number.isFinite(mins) || mins <= 0) return;
       idleTimer = setTimeout(() => {
-        logout('Phiên đã tự hết hạn sau 5 phút không hoạt động.');
-      }, 5 * 60 * 1000);
+        logout('Phiên đã tự hết hạn sau ' + mins + ' phút không hoạt động.');
+      }, mins * 60 * 1000);
     }
     ['click', 'keydown', 'mousemove', 'scroll', 'touchstart'].forEach(ev => {
       document.addEventListener(ev, resetIdleTimer, { passive: true });
@@ -2933,82 +3051,144 @@ export function renderAppHtml(initialContext = {}) {
       });
     }
 
-    function renderTable(txData) {
-      state.transactions = txData.items || [];
+    function renderTxRowHtml(tx) {
+      const isInc = tx.tx_type === 'income';
+      const checked = state.selectedTxIds.has(Number(tx.id)) ? 'checked' : '';
+      const selectCell = ROLE === 'viewer'
+        ? ''
+        : '<td class="px-3 py-3 text-center"><input type="checkbox" class="tx-select-cb w-4 h-4 rounded border-slate-300 text-cake-600" value="' + Number(tx.id) + '" ' + checked + ' data-change-action="tx-select" data-id="' + Number(tx.id) + '" /></td>';
+      const noteHtml = tx.note
+        ? '<div class="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">📝 ' + esc(tx.note) + '</div>'
+        : '';
+      const actionCell = ROLE === 'viewer'
+        ? ''
+        : '<td class="px-4 py-3 text-right whitespace-nowrap space-x-1"><button data-action="tx-resend" data-id="' + Number(tx.id) + '" class="px-2 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-medium text-amber-800">Gửi</button><button data-action="tx-edit" data-id="' + Number(tx.id) + '" class="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700">Sửa</button></td>';
+      return \`
+        <tr class="hover:bg-slate-50">
+          \${selectCell}
+          <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">\${esc(tx.tx_time_str)}</td>
+          <td class="px-4 py-3 text-xs font-medium">\${esc(tx.source_name || tx.source_id)}</td>
+          <td class="px-4 py-3 whitespace-nowrap"><span class="inline-block px-2 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span></td>
+          <td class="px-4 py-3 font-medium text-slate-800">\${esc(tx.description || tx.title)}</td>
+          <td class="px-4 py-3 text-xs text-slate-500"><div>\${esc(tx.detail)}</div>\${noteHtml}</td>
+          <td class="px-4 py-3 text-right font-bold tabular-nums \${isInc ? 'text-emerald-600' : 'text-rose-600'}">\${isInc ? '+' : ''}\${fmtVND(tx.amount)}</td>
+          \${actionCell}
+        </tr>
+      \`;
+    }
+
+    function renderTxMobileCardHtml(tx) {
+      const isInc = tx.tx_type === 'income';
+      const checked = state.selectedTxIds.has(Number(tx.id)) ? 'checked' : '';
+      const mobCb = ROLE === 'viewer'
+        ? ''
+        : '<input type="checkbox" class="tx-select-cb w-4 h-4 rounded border-slate-300 text-cake-600 shrink-0" value="' + Number(tx.id) + '" ' + checked + ' data-change-action="tx-select" data-id="' + Number(tx.id) + '" />';
+      const mobActions = ROLE === 'viewer'
+        ? ''
+        : '<div class="flex items-center gap-1 shrink-0"><button data-action="tx-resend" data-id="' + Number(tx.id) + '" class="px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 text-[11px] font-medium text-amber-800">Gửi</button><button data-action="tx-edit" data-id="' + Number(tx.id) + '" class="px-2 py-0.5 rounded-md border border-slate-200 bg-white text-[11px] font-medium text-slate-700">Sửa</button></div>';
+      const detailText = String(tx.detail || '').trim();
+      const noteHtml = tx.note
+        ? '<div class="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">📝 ' + esc(tx.note) + '</div>'
+        : '';
+      const subDetail = (detailText || noteHtml)
+        ? '<div class="text-[11px] text-slate-500 leading-snug break-words">' + (detailText ? '<div>' + esc(detailText) + '</div>' : '') + noteHtml + '</div>'
+        : '';
+      return \`
+        <div class="p-3 space-y-1.5 hover:bg-slate-50">
+          <div class="flex items-center justify-between gap-2">
+            <div class="flex items-center gap-1.5 min-w-0 flex-1">
+              \${mobCb}
+              <span class="inline-block px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span>
+              <span class="text-xs font-semibold text-slate-900 truncate">\${esc(tx.description || tx.title || 'Giao dịch')}</span>
+            </div>
+            <span class="text-xs font-bold tabular-nums shrink-0 \${isInc ? 'text-emerald-600' : 'text-rose-600'}">\${isInc ? '+' : ''}\${fmtVND(tx.amount)}</span>
+          </div>
+          <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500">
+            <span class="truncate">\${esc(tx.tx_time_str)} • <span class="font-medium text-slate-700">\${esc(tx.source_name || tx.source_id)}</span></span>
+            \${mobActions}
+          </div>
+          \${subDetail}
+        </div>
+      \`;
+    }
+
+    function updateTxScrollFooter(currentPage) {
+      const total = Number(state.txTotal || 0);
+      const shown = state.transactions.length;
+      const hasMore = currentPage < state.totalPages;
+      const infoEl = document.getElementById('tx-page-info');
+      if (infoEl) infoEl.textContent = 'Đang hiển thị ' + shown + ' / ' + total + ' giao dịch';
+      const prevBtn = document.getElementById('btn-prev-page');
+      const nextBtn = document.getElementById('btn-next-page');
+      if (prevBtn) prevBtn.disabled = currentPage <= 1;
+      if (nextBtn) nextBtn.disabled = !hasMore;
+      const loadMoreBtn = document.getElementById('btn-load-more-tx');
+      if (loadMoreBtn) {
+        loadMoreBtn.classList.toggle('hidden', !hasMore);
+        loadMoreBtn.disabled = !!state.txLoadingMore;
+        loadMoreBtn.textContent = state.txLoadingMore ? 'Đang tải thêm...' : 'Tải thêm giao dịch';
+      }
+      const allLoadedEl = document.getElementById('tx-all-loaded');
+      if (allLoadedEl) {
+        allLoadedEl.classList.toggle('hidden', !(shown > 0 && !hasMore));
+      }
+    }
+
+    function renderTable(txData, { append = false } = {}) {
+      const incoming = Array.isArray(txData.items) ? txData.items : [];
       state.totalPages = txData.totalPages || 1;
-      document.getElementById('tx-table-subtitle').textContent = txData.total + ' giao dịch';
-      document.getElementById('tx-page-info').textContent = 'Trang ' + txData.page + ' / ' + state.totalPages;
-      document.getElementById('btn-prev-page').disabled = txData.page <= 1;
-      document.getElementById('btn-next-page').disabled = txData.page >= state.totalPages;
+      state.txTotal = Number(txData.total || 0);
+      state.page = Number(txData.page || state.page || 1);
 
       const tbody = document.getElementById('tx-tbody');
       const mobList = document.getElementById('tx-mobile-list');
+
+      let toAppend = incoming;
+      if (append && state.transactions.length) {
+        const seen = new Set(state.transactions.map((x) => Number(x.id)));
+        toAppend = incoming.filter((x) => !seen.has(Number(x.id)));
+        state.transactions = state.transactions.concat(toAppend);
+      } else {
+        state.transactions = incoming.slice();
+      }
+
+      const subEl = document.getElementById('tx-table-subtitle');
+      if (subEl) subEl.textContent = state.txTotal + ' giao dịch';
+      updateTxScrollFooter(state.page);
+
       if (!state.transactions.length) {
         tbody.innerHTML = '<tr><td colspan="' + (ROLE === 'viewer' ? '6' : '8') + '" class="px-4 py-8 text-center text-slate-400">Không có giao dịch nào</td></tr>';
         if (mobList) mobList.innerHTML = '<div class="px-4 py-8 text-center text-xs text-slate-400">Không có giao dịch nào</div>';
         return;
       }
-      tbody.innerHTML = state.transactions.map(tx => {
-        const isInc = tx.tx_type === 'income';
-        const checked = state.selectedTxIds.has(Number(tx.id)) ? 'checked' : '';
-        const selectCell = ROLE === 'viewer'
-          ? ''
-          : '<td class="px-3 py-3 text-center"><input type="checkbox" class="tx-select-cb w-4 h-4 rounded border-slate-300 text-cake-600" value="' + Number(tx.id) + '" ' + checked + ' data-change-action="tx-select" data-id="' + Number(tx.id) + '" /></td>';
-        const noteHtml = tx.note
-          ? '<div class="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">📝 ' + esc(tx.note) + '</div>'
-          : '';
-        const actionCell = ROLE === 'viewer'
-          ? ''
-          : '<td class="px-4 py-3 text-right whitespace-nowrap space-x-1"><button data-action="tx-resend" data-id="' + Number(tx.id) + '" class="px-2 py-1 rounded-lg border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-medium text-amber-800">Gửi</button><button data-action="tx-edit" data-id="' + Number(tx.id) + '" class="px-2 py-1 rounded-lg border border-slate-200 hover:bg-slate-100 text-xs font-medium text-slate-700">Sửa</button></td>';
-        return \`
-          <tr class="hover:bg-slate-50">
-            \${selectCell}
-            <td class="px-4 py-3 text-xs text-slate-500 whitespace-nowrap">\${esc(tx.tx_time_str)}</td>
-            <td class="px-4 py-3 text-xs font-medium">\${esc(tx.source_name || tx.source_id)}</td>
-            <td class="px-4 py-3 whitespace-nowrap"><span class="inline-block px-2 py-0.5 rounded-full text-xs font-semibold whitespace-nowrap \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span></td>
-            <td class="px-4 py-3 font-medium text-slate-800">\${esc(tx.description || tx.title)}</td>
-            <td class="px-4 py-3 text-xs text-slate-500"><div>\${esc(tx.detail)}</div>\${noteHtml}</td>
-            <td class="px-4 py-3 text-right font-bold tabular-nums \${isInc ? 'text-emerald-600' : 'text-rose-600'}">\${isInc ? '+' : ''}\${fmtVND(tx.amount)}</td>
-            \${actionCell}
-          </tr>
-        \`;
-      }).join('');
 
-      if (mobList) {
-        mobList.innerHTML = state.transactions.map(tx => {
-          const isInc = tx.tx_type === 'income';
-          const checked = state.selectedTxIds.has(Number(tx.id)) ? 'checked' : '';
-          const mobCb = ROLE === 'viewer'
-            ? ''
-            : '<input type="checkbox" class="tx-select-cb w-4 h-4 rounded border-slate-300 text-cake-600 shrink-0" value="' + Number(tx.id) + '" ' + checked + ' data-change-action="tx-select" data-id="' + Number(tx.id) + '" />';
-          const mobActions = ROLE === 'viewer'
-            ? ''
-            : '<div class="flex items-center gap-1 shrink-0"><button data-action="tx-resend" data-id="' + Number(tx.id) + '" class="px-2 py-0.5 rounded-md border border-amber-200 bg-amber-50 text-[11px] font-medium text-amber-800">Gửi</button><button data-action="tx-edit" data-id="' + Number(tx.id) + '" class="px-2 py-0.5 rounded-md border border-slate-200 bg-white text-[11px] font-medium text-slate-700">Sửa</button></div>';
-          const detailText = String(tx.detail || '').trim();
-          const noteHtml = tx.note
-            ? '<div class="mt-1 inline-flex items-center gap-1 px-2 py-0.5 rounded-md bg-amber-50 border border-amber-200 text-amber-800 text-[11px]">📝 ' + esc(tx.note) + '</div>'
-            : '';
-          const subDetail = (detailText || noteHtml)
-            ? '<div class="text-[11px] text-slate-500 leading-snug break-words">' + (detailText ? '<div>' + esc(detailText) + '</div>' : '') + noteHtml + '</div>'
-            : '';
-          return \`
-            <div class="p-3 space-y-1.5 hover:bg-slate-50">
-              <div class="flex items-center justify-between gap-2">
-                <div class="flex items-center gap-1.5 min-w-0 flex-1">
-                  \${mobCb}
-                  <span class="inline-block px-1.5 py-0.5 rounded-full text-[10px] font-semibold shrink-0 \${isInc ? 'bg-emerald-50 text-emerald-700' : 'bg-rose-50 text-rose-700'}">\${isInc ? 'Thu' : 'Chi'}</span>
-                  <span class="text-xs font-semibold text-slate-900 truncate">\${esc(tx.description || tx.title || 'Giao dịch')}</span>
-                </div>
-                <span class="text-xs font-bold tabular-nums shrink-0 \${isInc ? 'text-emerald-600' : 'text-rose-600'}">\${isInc ? '+' : ''}\${fmtVND(tx.amount)}</span>
-              </div>
-              <div class="flex items-center justify-between gap-2 text-[11px] text-slate-500">
-                <span class="truncate">\${esc(tx.tx_time_str)} • <span class="font-medium text-slate-700">\${esc(tx.source_name || tx.source_id)}</span></span>
-                \${mobActions}
-              </div>
-              \${subDetail}
-            </div>
-          \`;
-        }).join('');
+      if (append) {
+        if (toAppend.length) {
+          tbody.insertAdjacentHTML('beforeend', toAppend.map(renderTxRowHtml).join(''));
+          if (mobList) mobList.insertAdjacentHTML('beforeend', toAppend.map(renderTxMobileCardHtml).join(''));
+        }
+      } else {
+        tbody.innerHTML = state.transactions.map(renderTxRowHtml).join('');
+        if (mobList) mobList.innerHTML = state.transactions.map(renderTxMobileCardHtml).join('');
+      }
+    }
+
+    async function loadMoreTransactions() {
+      if (state.txLoadingMore || !TOKEN) return;
+      if (state.page >= state.totalPages) return;
+      state.txLoadingMore = true;
+      updateTxScrollFooter(state.page);
+      try {
+        const nextPage = state.page + 1;
+        const p = getFilterParams();
+        const qs = p.toString();
+        const txData = await api('/api/transactions?' + qs + '&page=' + nextPage + '&limit=' + state.pageSize);
+        renderTable(txData, { append: true });
+      } catch (err) {
+        toast('Không tải thêm được giao dịch: ' + err.message, true);
+      } finally {
+        state.txLoadingMore = false;
+        updateTxScrollFooter(state.page);
       }
     }
 
@@ -3528,18 +3708,34 @@ export function renderAppHtml(initialContext = {}) {
       try {
         const res = await api('/api/admin/sessions');
         const items = res.items || [];
+        if (Number.isFinite(Number(res.session_idle_timeout_minutes))) {
+          state.sessionIdleTimeoutMinutes = Math.max(0, Math.round(Number(res.session_idle_timeout_minutes)));
+          resetIdleTimer();
+        }
         if (cntEl) cntEl.textContent = String(items.length);
         if (!items.length) {
-          tbody.innerHTML = '<tr><td colspan="5" class="px-3 py-4 text-center text-slate-400">Không có phiên hoạt động.</td></tr>';
+          tbody.innerHTML = '<tr><td colspan="6" class="px-3 py-4 text-center text-slate-400">Không có phiên hoạt động.</td></tr>';
           return;
         }
         const methodBadge = (m) => {
           if (m === 'passkey') return '<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Passkey</span>';
           if (m === 'tele_admin') return '<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">Tele Admin</span>';
+          if (m === 'token') return '<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-sky-50 text-sky-700 border border-sky-200">Token</span>';
           return '<span class="px-2 py-0.5 rounded-full text-[11px] font-semibold bg-slate-100 text-slate-700 border border-slate-200">Mật khẩu</span>';
+        };
+        const roleBadge = (r) => {
+          if (r === 'admin') return '<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-amber-50 text-amber-700 border border-amber-200">Admin</span>';
+          return '<span class="px-2 py-0.5 rounded-full text-[10px] font-semibold bg-indigo-50 text-indigo-700 border border-indigo-200">User</span>';
         };
         tbody.innerHTML = items.map(s => \`
           <tr>
+            <td class="px-3 py-2.5 whitespace-nowrap">
+              <div class="flex items-center gap-1.5">
+                \${roleBadge(s.role)}
+                <span class="font-semibold text-slate-900">\${esc(s.display_name || (s.role === 'admin' ? 'Admin' : ('Chat #' + (s.chat_id || ''))))}</span>
+              </div>
+              \${s.chat_id ? '<div class="font-mono text-[10px] text-slate-400 mt-0.5">' + esc(s.chat_id) + '</div>' : ''}
+            </td>
             <td class="px-3 py-2.5 whitespace-nowrap">
               <div class="font-semibold text-slate-900">\${esc(s.device_label || 'Trình duyệt web')}</div>
               \${s.is_current ? '<span class="inline-block mt-1 px-2 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 text-emerald-700 border border-emerald-200">Thiết bị này</span>' : ''}
@@ -3555,7 +3751,7 @@ export function renderAppHtml(initialContext = {}) {
           </tr>
         \`).join('');
       } catch (err) {
-        tbody.innerHTML = '<tr><td colspan="5" class="px-3 py-4 text-center text-rose-600">' + esc(err.message) + '</td></tr>';
+        tbody.innerHTML = '<tr><td colspan="6" class="px-3 py-4 text-center text-rose-600">' + esc(err.message) + '</td></tr>';
       }
     }
 
@@ -3580,6 +3776,265 @@ export function renderAppHtml(initialContext = {}) {
         await loadAdminSessions();
       } catch (err) { toast(err.message, true); }
     });
+
+    function syncSessionTimeoutForm(minutes) {
+      const m = Number.isFinite(Number(minutes)) ? Math.max(0, Math.round(Number(minutes))) : 5;
+      const presetEl = document.getElementById('setting-session-timeout-preset');
+      const customWrap = document.getElementById('setting-session-timeout-custom-wrap');
+      const minInput = document.getElementById('setting-session-timeout-minutes');
+      if (minInput) minInput.value = String(m);
+      if (!presetEl) return;
+      const known = Array.from(presetEl.options).map((o) => o.value).filter((v) => v !== 'custom');
+      if (known.includes(String(m))) {
+        presetEl.value = String(m);
+        if (customWrap) customWrap.classList.add('hidden');
+      } else {
+        presetEl.value = 'custom';
+        if (customWrap) customWrap.classList.remove('hidden');
+      }
+    }
+
+    async function loadSessionPolicy() {
+      if (ROLE !== 'admin') return;
+      try {
+        const res = await api('/api/admin/session-policy');
+        const m = Number.isFinite(Number(res.session_idle_timeout_minutes))
+          ? Math.max(0, Math.round(Number(res.session_idle_timeout_minutes)))
+          : 5;
+        state.sessionIdleTimeoutMinutes = m;
+        syncSessionTimeoutForm(m);
+        resetIdleTimer();
+      } catch (err) {
+        toast('Không tải được cấu hình thời gian phiên: ' + err.message, true);
+      }
+    }
+
+    const sessionTimeoutPresetEl = document.getElementById('setting-session-timeout-preset');
+    if (sessionTimeoutPresetEl) {
+      sessionTimeoutPresetEl.addEventListener('change', () => {
+        const val = sessionTimeoutPresetEl.value;
+        const customWrap = document.getElementById('setting-session-timeout-custom-wrap');
+        const minInput = document.getElementById('setting-session-timeout-minutes');
+        if (val === 'custom') {
+          if (customWrap) customWrap.classList.remove('hidden');
+        } else {
+          if (customWrap) customWrap.classList.add('hidden');
+          if (minInput) minInput.value = String(val);
+        }
+      });
+    }
+
+    const sessionPolicyForm = document.getElementById('session-policy-form');
+    if (sessionPolicyForm) {
+      sessionPolicyForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const btn = document.getElementById('btn-save-session-policy');
+        const presetEl = document.getElementById('setting-session-timeout-preset');
+        const minInput = document.getElementById('setting-session-timeout-minutes');
+        const raw = presetEl && presetEl.value !== 'custom' ? presetEl.value : (minInput ? minInput.value : '5');
+        const mins = Math.max(0, Math.min(10080, Math.round(Number(raw || 0))));
+        if (!Number.isFinite(mins)) {
+          toast('Giá trị phút không hợp lệ.', true);
+          return;
+        }
+        if (btn) btn.disabled = true;
+        try {
+          const res = await api('/api/admin/session-policy', {
+            method: 'POST',
+            body: JSON.stringify({ session_idle_timeout_minutes: mins }),
+          });
+          const applied = Number.isFinite(Number(res.session_idle_timeout_minutes))
+            ? Math.max(0, Math.round(Number(res.session_idle_timeout_minutes)))
+            : mins;
+          state.sessionIdleTimeoutMinutes = applied;
+          syncSessionTimeoutForm(applied);
+          resetIdleTimer();
+          toast(applied === 0 ? 'Đã đặt thời gian phiên: Không giới hạn.' : ('Đã lưu thời gian phiên: ' + applied + ' phút.'));
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+
+    function fmtSessionTimeoutLabel(mins) {
+      const m = Number(mins);
+      if (!Number.isFinite(m) || m <= 0) return 'Không giới hạn';
+      if (m >= 1440 && m % 1440 === 0) return (m / 1440) + ' ngày';
+      if (m >= 60 && m % 60 === 0) return (m / 60) + ' giờ';
+      return m + ' phút';
+    }
+
+    async function loadMySessions() {
+      const listEl = document.getElementById('my-sessions-list');
+      const hintEl = document.getElementById('my-sessions-timeout-hint');
+      if (!listEl || ROLE === 'viewer') return;
+      listEl.innerHTML = '<div class="text-xs text-slate-400 py-2">Đang tải danh sách phiên...</div>';
+      try {
+        const res = await api('/api/me/sessions');
+        const items = res.items || [];
+        if (Number.isFinite(Number(res.session_idle_timeout_minutes))) {
+          state.sessionIdleTimeoutMinutes = Math.max(0, Math.round(Number(res.session_idle_timeout_minutes)));
+          resetIdleTimer();
+        }
+        if (hintEl) {
+          hintEl.textContent = 'Hết hạn sau: ' + fmtSessionTimeoutLabel(state.sessionIdleTimeoutMinutes);
+        }
+        if (!items.length) {
+          listEl.innerHTML = '<div class="text-xs text-slate-400 py-2">Chưa có phiên hoạt động.</div>';
+          return;
+        }
+        const methodLabel = (m) => {
+          if (m === 'passkey') return 'Passkey';
+          if (m === 'tele_admin') return 'Tele Admin';
+          if (m === 'token') return 'Token';
+          return 'Mật khẩu';
+        };
+        listEl.innerHTML = items.map((s) => \`
+          <div class="flex items-center justify-between gap-3 rounded-xl border border-slate-100 bg-slate-50/70 px-3 py-2.5 text-xs">
+            <div class="min-w-0">
+              <div class="flex items-center gap-1.5 flex-wrap">
+                <span class="font-semibold text-slate-800 truncate">\${esc(s.device_label || 'Trình duyệt web')}</span>
+                <span class="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-white border border-slate-200 text-slate-600">\${esc(methodLabel(s.auth_method))}</span>
+                \${s.is_current ? '<span class="px-1.5 py-0.5 rounded-full text-[10px] font-semibold bg-emerald-50 border border-emerald-200 text-emerald-700">Thiết bị này</span>' : ''}
+              </div>
+              <div class="text-[11px] text-slate-500 mt-0.5">\${esc(s.ip_address || 'Không rõ IP')} • \${fmtShortDateTime(s.last_activity_at)}</div>
+            </div>
+            \${s.is_current
+              ? '<span class="text-[11px] text-slate-400 shrink-0">Hiện tại</span>'
+              : \`<button type="button" data-action="revoke-my-session" data-id="\${esc(encodeURIComponent(s.jti))}" class="shrink-0 px-2.5 py-1 rounded-lg border border-rose-200 bg-white text-rose-600 hover:bg-rose-50 text-[11px] font-semibold">Thu hồi</button>\`}
+          </div>
+        \`).join('');
+      } catch (err) {
+        listEl.innerHTML = '<div class="text-xs text-rose-600 py-2">' + esc(err.message) + '</div>';
+      }
+    }
+
+    async function openMyAccountModal() {
+      if (ROLE === 'viewer') return;
+      const modal = document.getElementById('my-account-modal');
+      if (!modal) return;
+      modal.classList.remove('hidden');
+      const form = document.getElementById('my-password-form');
+      if (form) form.reset();
+      try {
+        const acct = await api('/api/me/account');
+        if (Number.isFinite(Number(acct.session_idle_timeout_minutes))) {
+          state.sessionIdleTimeoutMinutes = Math.max(0, Math.round(Number(acct.session_idle_timeout_minutes)));
+          resetIdleTimer();
+        }
+        const subEl = document.getElementById('my-account-subtitle');
+        if (subEl) {
+          const name = acct.display_name || (ROLE === 'admin' ? 'Quản trị viên' : ('Chat #' + (acct.chat_id || '')));
+          subEl.textContent = name + (acct.role === 'admin' ? ' (Admin)' : ' (Người dùng)');
+        }
+        const needCurrent = acct.role === 'admin' ? (acct.auth_method !== 'tele_admin') : Boolean(acct.has_password);
+        const curWrap = document.getElementById('my-pw-current-wrap');
+        const curInput = document.getElementById('my-pw-current');
+        const hintEl = document.getElementById('my-pw-hint');
+        const newInput = document.getElementById('my-pw-new');
+        if (curWrap) curWrap.classList.toggle('hidden', !needCurrent);
+        if (curInput) curInput.required = needCurrent;
+        if (newInput) newInput.minLength = acct.role === 'admin' ? 12 : 6;
+        if (hintEl) {
+          if (acct.role === 'admin') {
+            hintEl.textContent = acct.auth_method === 'tele_admin'
+              ? 'Bạn đang đăng nhập bằng Tele Admin (/config), có thể đặt mật khẩu mới (12–128 ký tự) mà không cần nhập mật khẩu cũ.'
+              : 'Mật khẩu Admin yêu cầu 12–128 ký tự. Đổi mật khẩu sẽ tự đăng xuất các thiết bị khác.';
+          } else if (acct.has_password) {
+            hintEl.textContent = 'Nhập mật khẩu hiện tại và mật khẩu mới (6–128 ký tự). Đổi mật khẩu sẽ tự đăng xuất các thiết bị khác.';
+          } else {
+            hintEl.textContent = 'Bạn chưa đặt mật khẩu web. Có thể tạo mật khẩu riêng (6–128 ký tự) để đăng nhập nhanh lần sau.';
+          }
+        }
+      } catch (err) {
+        toast('Không tải được thông tin tài khoản: ' + err.message, true);
+      }
+      await loadMySessions();
+    }
+
+    function closeMyAccountModal() {
+      const modal = document.getElementById('my-account-modal');
+      if (modal) modal.classList.add('hidden');
+    }
+
+    window.revokeMySessionItem = async (encodedJti) => {
+      if (!confirm('Thu hồi và đăng xuất phiên thiết bị này?')) return;
+      try {
+        await api('/api/me/sessions/' + encodedJti, { method: 'DELETE' });
+        toast('Đã thu hồi phiên đăng nhập.');
+        await loadMySessions();
+        if (ROLE === 'admin' && state.tabLoaded.adminSessions) {
+          loadAdminSessions().catch(() => {});
+        }
+      } catch (err) { toast(err.message, true); }
+    };
+
+    const btnOpenAccount = document.getElementById('btn-open-account');
+    if (btnOpenAccount) btnOpenAccount.addEventListener('click', openMyAccountModal);
+    const btnCloseAccount = document.getElementById('btn-close-account-modal');
+    if (btnCloseAccount) btnCloseAccount.addEventListener('click', closeMyAccountModal);
+    const myAccountModalEl = document.getElementById('my-account-modal');
+    if (myAccountModalEl) {
+      myAccountModalEl.addEventListener('click', (e) => {
+        if (e.target === myAccountModalEl) closeMyAccountModal();
+      });
+    }
+
+    const myPwForm = document.getElementById('my-password-form');
+    if (myPwForm) {
+      myPwForm.addEventListener('submit', async (e) => {
+        e.preventDefault();
+        const curInput = document.getElementById('my-pw-current');
+        const newInput = document.getElementById('my-pw-new');
+        const cfmInput = document.getElementById('my-pw-confirm');
+        const btn = document.getElementById('btn-my-change-password');
+        const current_password = curInput ? curInput.value : '';
+        const new_password = newInput ? newInput.value : '';
+        const confirm_password = cfmInput ? cfmInput.value : '';
+        if (new_password !== confirm_password) {
+          toast('Mật khẩu xác nhận không khớp.', true);
+          return;
+        }
+        const minLen = ROLE === 'admin' ? 12 : 6;
+        if (new_password.length < minLen) {
+          toast('Mật khẩu mới cần tối thiểu ' + minLen + ' ký tự.', true);
+          return;
+        }
+        if (btn) btn.disabled = true;
+        try {
+          await api('/api/auth/change-password', {
+            method: 'POST',
+            body: JSON.stringify({ current_password, new_password }),
+          });
+          toast('Đã cập nhật mật khẩu và đăng xuất các thiết bị khác.');
+          myPwForm.reset();
+          await openMyAccountModal();
+        } catch (err) {
+          toast(err.message, true);
+        } finally {
+          if (btn) btn.disabled = false;
+        }
+      });
+    }
+
+    const btnMyRevokeOthers = document.getElementById('btn-my-revoke-other-sessions');
+    if (btnMyRevokeOthers) {
+      btnMyRevokeOthers.addEventListener('click', async () => {
+        if (!confirm('Đăng xuất toàn bộ các thiết bị khác của tài khoản này?')) return;
+        try {
+          await api('/api/me/sessions/revoke-others', { method: 'POST' });
+          toast('Đã đăng xuất các thiết bị khác.');
+          await loadMySessions();
+          if (ROLE === 'admin' && state.tabLoaded.adminSessions) {
+            loadAdminSessions().catch(() => {});
+          }
+        } catch (err) { toast(err.message, true); }
+      });
+    }
+
+
 
 
     document.getElementById('btn-download-backup').addEventListener('click', async () => {
@@ -4244,6 +4699,10 @@ export function renderAppHtml(initialContext = {}) {
               state.tabLoaded.adminPasskeys = true;
               loadAdminPasskeys().catch(() => { state.tabLoaded.adminPasskeys = false; });
             }
+            if (!state.tabLoaded.adminSessionPolicy) {
+              state.tabLoaded.adminSessionPolicy = true;
+              loadSessionPolicy().catch(() => { state.tabLoaded.adminSessionPolicy = false; });
+            }
             if (!state.tabLoaded.adminR2Backup) {
               state.tabLoaded.adminR2Backup = true;
               loadR2BackupConfig().catch(() => { state.tabLoaded.adminR2Backup = false; });
@@ -4261,6 +4720,30 @@ export function renderAppHtml(initialContext = {}) {
         });
       });
     });
+
+    function switchSettingsSubtab(name) {
+      const target = name || 'general';
+      document.querySelectorAll('[data-settings-group]').forEach((el) => {
+        el.classList.toggle('hidden', el.getAttribute('data-settings-group') !== target);
+      });
+      document.querySelectorAll('.settings-subtab-btn').forEach((b) => {
+        const active = b.getAttribute('data-settings-tab') === target;
+        b.classList.toggle('bg-cake-600', active);
+        b.classList.toggle('text-white', active);
+        b.classList.toggle('border-cake-600', active);
+        b.classList.toggle('shadow-sm', active);
+        b.classList.toggle('bg-white', !active);
+        b.classList.toggle('text-slate-600', !active);
+        b.classList.toggle('border-slate-200', !active);
+        b.classList.toggle('hover:bg-slate-50', !active);
+      });
+    }
+    document.querySelectorAll('.settings-subtab-btn').forEach((btn) => {
+      btn.addEventListener('click', () => {
+        switchSettingsSubtab(btn.getAttribute('data-settings-tab') || 'general');
+      });
+    });
+    switchSettingsSubtab('general');
 
     document.getElementById('fund-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -4664,6 +5147,22 @@ export function renderAppHtml(initialContext = {}) {
     }
     document.getElementById('btn-prev-page').addEventListener('click', () => { if (state.page > 1) { state.page--; loadDashboard(); } });
     document.getElementById('btn-next-page').addEventListener('click', () => { if (state.page < state.totalPages) { state.page++; loadDashboard(); } });
+    const btnLoadMoreTx = document.getElementById('btn-load-more-tx');
+    if (btnLoadMoreTx) {
+      btnLoadMoreTx.addEventListener('click', () => { loadMoreTransactions(); });
+    }
+    const txScrollSentinel = document.getElementById('tx-scroll-sentinel');
+    if (txScrollSentinel && typeof IntersectionObserver === 'function') {
+      const txObserver = new IntersectionObserver((entries) => {
+        if (!entries || !entries.some((e) => e.isIntersecting)) return;
+        const dashTab = document.getElementById('tab-dashboard');
+        if (dashTab && dashTab.classList.contains('hidden')) return;
+        if (!state.txLoadingMore && state.transactions.length > 0 && state.page < state.totalPages) {
+          loadMoreTransactions();
+        }
+      }, { rootMargin: '220px' });
+      txObserver.observe(txScrollSentinel);
+    }
     document.getElementById('btn-refresh').addEventListener('click', () => Promise.all([loadSources(), loadDashboard()]));
     document.getElementById('btn-scan-all').addEventListener('click', () => {
       enqueueJob({
@@ -6633,6 +7132,7 @@ export function renderAppHtml(initialContext = {}) {
       if (act === 'r2-restore') return window.restoreFromR2Key && window.restoreFromR2Key(btn.getAttribute('data-key') || '');
       if (act === 'r2-delete') return window.deleteR2BackupKey && window.deleteR2BackupKey(btn.getAttribute('data-key') || '');
       if (act === 'revoke-session') return window.revokeAdminSessionItem && window.revokeAdminSessionItem(id);
+      if (act === 'revoke-my-session') return window.revokeMySessionItem && window.revokeMySessionItem(id);
       if (act === 'share-announce') return window.openShareAnnounceModal && window.openShareAnnounceModal(id);
       if (act === 'share-copy') return window.copyShareUrl && window.copyShareUrl(btn.getAttribute('data-url') || '');
       if (act === 'share-alias') return window.openShareAliasEditor && window.openShareAliasEditor(id, btn.getAttribute('data-alias') || '', btn.getAttribute('data-title') || '');

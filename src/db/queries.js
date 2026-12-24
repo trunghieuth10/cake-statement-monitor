@@ -17,6 +17,7 @@ const HOT_SETTING_KEYS = new Set([
   'telegram_bot_token',
   'telegram_webhook_secret',
   'auth_secret',
+  'session_idle_timeout_minutes',
 ]);
 const HOT_SETTING_TTL_MS = 300_000;
 const globalHotSettingsCache = new Map();
@@ -323,6 +324,9 @@ export async function ensureSchema(db) {
       }
       if (!buColNames.has('min_scan_interval')) {
         await db.prepare(`ALTER TABLE bot_users ADD COLUMN min_scan_interval INTEGER`).run();
+      }
+      if (!buColNames.has('password_hash')) {
+        await db.prepare(`ALTER TABLE bot_users ADD COLUMN password_hash TEXT`).run();
       }
 
       const { results: usCols } = await db.prepare(`PRAGMA table_info(user_sessions)`).all();
@@ -2092,7 +2096,56 @@ export async function dedupeTransactions(db, {
   };
 }
 
-export const SESSION_IDLE_TIMEOUT_SEC = 300; // 5 phút không hoạt động tự hết hạn
+export const SESSION_IDLE_TIMEOUT_SEC = 300; // 5 phút mặc định không hoạt động tự hết hạn
+export const DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES = 5;
+export const SESSION_TIMEOUT_SETTING_KEY = 'session_idle_timeout_minutes';
+
+export async function getSessionIdleTimeoutMinutes(db) {
+  if (!db) return DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES;
+  try {
+    const raw = await getSetting(db, SESSION_TIMEOUT_SETTING_KEY);
+    if (raw === null || raw === undefined || String(raw).trim() === '') {
+      return DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES;
+    }
+    const num = Math.trunc(Number(raw));
+    if (!Number.isFinite(num) || num < 0) return DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES;
+    if (num === 0) return 0; // 0 = không giới hạn thời gian nhàn rỗi
+    return Math.min(10080, Math.max(1, num)); // 1 phút – 7 ngày
+  } catch {
+    return DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES;
+  }
+}
+
+export async function getSessionIdleTimeoutSec(db) {
+  const mins = await getSessionIdleTimeoutMinutes(db);
+  return mins === 0 ? 0 : mins * 60;
+}
+
+export async function setSessionIdleTimeoutMinutes(db, minutes) {
+  const raw = Math.trunc(Number(minutes));
+  const normalized = !Number.isFinite(raw) || raw < 0
+    ? DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES
+    : (raw === 0 ? 0 : Math.min(10080, Math.max(1, raw)));
+  await setSetting(db, SESSION_TIMEOUT_SETTING_KEY, String(normalized));
+  return normalized;
+}
+
+export async function getUserPasswordHash(db, chatId) {
+  if (!db || !chatId) return null;
+  const row = await db
+    .prepare(`SELECT password_hash FROM bot_users WHERE chat_id = ?`)
+    .bind(String(chatId))
+    .first();
+  return row?.password_hash ? String(row.password_hash) : null;
+}
+
+export async function setUserPasswordHash(db, chatId, passwordHash) {
+  if (!db || !chatId || !passwordHash) return null;
+  return await db
+    .prepare(`UPDATE bot_users SET password_hash = ?, last_seen_at = unixepoch() WHERE chat_id = ?`)
+    .bind(String(passwordHash), String(chatId))
+    .run();
+}
 
 export async function createSession(db, {
   jti,
@@ -2141,7 +2194,8 @@ export async function createSession(db, {
 
 export async function listActiveAdminSessions(db, nowSec = Math.floor(Date.now() / 1000)) {
   if (!db) return [];
-  const minActivity = nowSec - SESSION_IDLE_TIMEOUT_SEC;
+  const idleSec = await getSessionIdleTimeoutSec(db);
+  const minActivity = idleSec > 0 ? nowSec - idleSec : 0;
   const { results } = await db
     .prepare(`
       SELECT jti, role, chat_id, auth_method, device_label, user_agent, ip_address, last_activity_at, expires_at, created_at
@@ -2153,6 +2207,62 @@ export async function listActiveAdminSessions(db, nowSec = Math.floor(Date.now()
     .bind(nowSec, minActivity)
     .all();
   return results || [];
+}
+
+export async function listAllActiveSessions(db, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!db) return [];
+  const idleSec = await getSessionIdleTimeoutSec(db);
+  const minActivity = idleSec > 0 ? nowSec - idleSec : 0;
+  const { results } = await db
+    .prepare(`
+      SELECT s.jti, s.role, s.chat_id, s.auth_method, s.device_label, s.user_agent, s.ip_address,
+             s.last_activity_at, s.expires_at, s.created_at,
+             COALESCE(NULLIF(TRIM(u.chat_title), ''), NULLIF(TRIM(u.full_name), ''), u.username, '') AS display_name
+      FROM user_sessions s
+      LEFT JOIN bot_users u ON u.chat_id = s.chat_id
+      WHERE s.revoked = 0 AND s.expires_at > ? AND s.last_activity_at >= ?
+      ORDER BY s.last_activity_at DESC
+      LIMIT 100
+    `)
+    .bind(nowSec, minActivity)
+    .all();
+  return results || [];
+}
+
+export async function listActiveSessionsForUser(db, chatId, isAdmin = false, nowSec = Math.floor(Date.now() / 1000)) {
+  if (!db) return [];
+  const idleSec = await getSessionIdleTimeoutSec(db);
+  const minActivity = idleSec > 0 ? nowSec - idleSec : 0;
+  const sql = isAdmin
+    ? `SELECT jti, role, chat_id, auth_method, device_label, user_agent, ip_address, last_activity_at, expires_at, created_at
+       FROM user_sessions
+       WHERE role = 'admin' AND revoked = 0 AND expires_at > ? AND last_activity_at >= ?
+       ORDER BY last_activity_at DESC
+       LIMIT 50`
+    : `SELECT jti, role, chat_id, auth_method, device_label, user_agent, ip_address, last_activity_at, expires_at, created_at
+       FROM user_sessions
+       WHERE role != 'admin' AND chat_id = ? AND revoked = 0 AND expires_at > ? AND last_activity_at >= ?
+       ORDER BY last_activity_at DESC
+       LIMIT 50`;
+  const stmt = isAdmin
+    ? db.prepare(sql).bind(nowSec, minActivity)
+    : db.prepare(sql).bind(String(chatId), nowSec, minActivity);
+  const { results } = await stmt.all();
+  return results || [];
+}
+
+export async function revokeOtherUserSessions(db, chatId, currentJti, isAdmin = false) {
+  if (!db || !currentJti) return null;
+  if (isAdmin) {
+    return await db
+      .prepare(`UPDATE user_sessions SET revoked = 1 WHERE role = 'admin' AND jti != ? AND revoked = 0`)
+      .bind(String(currentJti))
+      .run();
+  }
+  return await db
+    .prepare(`UPDATE user_sessions SET revoked = 1 WHERE role != 'admin' AND chat_id = ? AND jti != ? AND revoked = 0`)
+    .bind(String(chatId), String(currentJti))
+    .run();
 }
 
 export async function revokeOtherAdminSessions(db, currentJti) {
@@ -2255,9 +2365,11 @@ export async function validateAndTouchSession(db, jti, nowSec = Math.floor(Date.
   if (Number(row.expires_at) <= nowSec) {
     return { valid: false, error: 'Liên kết đăng nhập đã hết hạn.' };
   }
-  if ((nowSec - Number(row.last_activity_at)) > SESSION_IDLE_TIMEOUT_SEC) {
+  const idleTimeoutSec = await getSessionIdleTimeoutSec(db);
+  if (idleTimeoutSec > 0 && (nowSec - Number(row.last_activity_at)) > idleTimeoutSec) {
     await db.prepare(`UPDATE user_sessions SET revoked = 1 WHERE jti = ?`).bind(String(jti)).run().catch(() => {});
-    return { valid: false, error: 'Phiên đã tự hết hạn sau 5 phút không hoạt động.' };
+    const mins = Math.max(1, Math.round(idleTimeoutSec / 60));
+    return { valid: false, error: `Phiên đã tự hết hạn sau ${mins} phút không hoạt động.` };
   }
 
   if (meta && (!row.device_label || !row.ip_address)) {

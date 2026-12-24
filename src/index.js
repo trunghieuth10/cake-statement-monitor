@@ -34,7 +34,14 @@ import {
   validateAndTouchSession,
   revokeSession,
   listActiveAdminSessions,
+  listAllActiveSessions,
+  listActiveSessionsForUser,
   revokeOtherAdminSessions,
+  revokeOtherUserSessions,
+  getSessionIdleTimeoutMinutes,
+  setSessionIdleTimeoutMinutes,
+  getUserPasswordHash,
+  setUserPasswordHash,
   saveWebAuthnChallenge,
   consumeWebAuthnChallenge,
   listAdminPasskeys,
@@ -1210,14 +1217,16 @@ export default {
         }
       }
 
-      const [appName, txTableCfg, passkeyList] = await Promise.all([
+      const [appName, txTableCfg, sessionIdleTimeoutMinutes, passkeyList] = await Promise.all([
         getAppName(env?.DB),
         getTxTableConfig(env?.DB),
+        env?.DB ? getSessionIdleTimeoutMinutes(env.DB).catch(() => 5) : Promise.resolve(5),
         !initialContext.token && env?.DB ? listAdminPasskeys(env.DB).catch(() => []) : Promise.resolve(null),
       ]);
       initialContext.appName = appName;
       initialContext.pageSizeOptions = txTableCfg.pageSizeOptions;
       initialContext.defaultPageSize = txTableCfg.defaultPageSize;
+      initialContext.sessionIdleTimeoutMinutes = sessionIdleTimeoutMinutes;
       if (Array.isArray(passkeyList)) {
         initialContext.passkeyAvailable = passkeyList.length > 0;
       }
@@ -1441,34 +1450,119 @@ export default {
         return json({ ok: true });
       }
 
+      if (pathname === '/api/me/account' && request.method === 'GET') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có tài khoản.' }, 403);
+        const idleTimeoutMinutes = await getSessionIdleTimeoutMinutes(env.DB);
+        if (isAdmin) {
+          return json({
+            ok: true,
+            role: 'admin',
+            chat_id: 'admin',
+            has_password: true,
+            auth_method: auth.auth_method || 'password',
+            session_idle_timeout_minutes: idleTimeoutMinutes,
+          });
+        }
+        const existingHash = await getUserPasswordHash(env.DB, auth.chat_id);
+        return json({
+          ok: true,
+          role: auth.role,
+          chat_id: String(auth.chat_id),
+          has_password: Boolean(existingHash),
+          auth_method: auth.auth_method || 'magic_link',
+          session_idle_timeout_minutes: idleTimeoutMinutes,
+        });
+      }
+
+      if (pathname === '/api/me/sessions' && request.method === 'GET') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có phiên đăng nhập.' }, 403);
+        const rows = await listActiveSessionsForUser(env.DB, auth.chat_id, isAdmin);
+        const idleTimeoutMinutes = await getSessionIdleTimeoutMinutes(env.DB);
+        const items = rows.map((r) => ({
+          jti: r.jti,
+          role: r.role,
+          chat_id: r.chat_id,
+          auth_method: r.auth_method || 'password',
+          device_label: r.device_label || parseDeviceLabel(r.user_agent || ''),
+          ip_address: r.ip_address || 'Không rõ',
+          last_activity_at: r.last_activity_at,
+          created_at: r.created_at,
+          expires_at: r.expires_at,
+          is_current: Boolean(auth.jti && r.jti === auth.jti),
+        }));
+        return json({ items, session_idle_timeout_minutes: idleTimeoutMinutes });
+      }
+
+      if (pathname === '/api/me/sessions/revoke-others' && request.method === 'POST') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền thu hồi phiên.' }, 403);
+        if (!auth.jti) return json({ error: 'Không xác định được phiên hiện tại.' }, 400);
+        await revokeOtherUserSessions(env.DB, auth.chat_id, auth.jti, isAdmin);
+        return json({ ok: true });
+      }
+
+      const mySessionDelMatch = pathname.match(/^\/api\/me\/sessions\/([^/]+)$/);
+      if (mySessionDelMatch && request.method === 'DELETE') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền thu hồi phiên.' }, 403);
+        const targetJti = decodeURIComponent(mySessionDelMatch[1]);
+        const mySessions = await listActiveSessionsForUser(env.DB, auth.chat_id, isAdmin);
+        if (!mySessions.some((s) => s.jti === targetJti)) {
+          return json({ error: 'Không tìm thấy phiên của bạn.' }, 404);
+        }
+        await revokeSession(env.DB, targetJti);
+        return json({ ok: true, revoked_current: Boolean(auth.jti && targetJti === auth.jti) });
+      }
+
       if (pathname === '/api/auth/change-password' && request.method === 'POST') {
-        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền đổi mật khẩu.' }, 403);
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền đổi mật khẩu.' }, 403);
         try {
           const body = await request.json();
           const currentPassword = String(body?.current_password || '');
           const newPassword = String(body?.new_password || '');
-          const isTeleAdminSession = auth.auth_method === 'tele_admin';
           if (!newPassword) {
             return json({ error: 'Vui lòng nhập mật khẩu mới.' }, 400);
           }
-          if (newPassword.length < 12 || newPassword.length > 128) {
-            return json({ error: 'Mật khẩu mới phải có độ dài từ 12 đến 128 ký tự.' }, 400);
+
+          if (isAdmin) {
+            const isTeleAdminSession = auth.auth_method === 'tele_admin';
+            if (newPassword.length < 12 || newPassword.length > 128) {
+              return json({ error: 'Mật khẩu mới của Admin phải có độ dài từ 12 đến 128 ký tự.' }, 400);
+            }
+            if (!isTeleAdminSession) {
+              if (!currentPassword) {
+                return json({ error: 'Vui lòng nhập mật khẩu hiện tại.' }, 400);
+              }
+              const { storedHash } = await getOrInitAdminPassword(env);
+              const pwCheck = await verifyPassword(currentPassword, storedHash);
+              if (!pwCheck.ok) {
+                return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
+              }
+            }
+            await setSetting(env.DB, 'admin_password', await hashPassword(newPassword));
+            await setSetting(env.DB, 'admin_logged_in', '1');
+            await deleteSetting(env.DB, 'admin_initial_password_once');
+            if (auth.jti) {
+              await revokeOtherAdminSessions(env.DB, auth.jti);
+            }
+            return json({ ok: true });
           }
-          if (!isTeleAdminSession) {
+
+          // Regular chat user changing/setting their own password
+          if (newPassword.length < 6 || newPassword.length > 128) {
+            return json({ error: 'Mật khẩu mới phải có độ dài từ 6 đến 128 ký tự.' }, 400);
+          }
+          const existingHash = await getUserPasswordHash(env.DB, auth.chat_id);
+          if (existingHash) {
             if (!currentPassword) {
               return json({ error: 'Vui lòng nhập mật khẩu hiện tại.' }, 400);
             }
-            const { storedHash } = await getOrInitAdminPassword(env);
-            const pwCheck = await verifyPassword(currentPassword, storedHash);
+            const pwCheck = await verifyPassword(currentPassword, existingHash);
             if (!pwCheck.ok) {
               return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
             }
           }
-          await setSetting(env.DB, 'admin_password', await hashPassword(newPassword));
-          await setSetting(env.DB, 'admin_logged_in', '1');
-          await deleteSetting(env.DB, 'admin_initial_password_once');
+          await setUserPasswordHash(env.DB, auth.chat_id, await hashPassword(newPassword));
           if (auth.jti) {
-            await revokeOtherAdminSessions(env.DB, auth.jti);
+            await revokeOtherUserSessions(env.DB, auth.chat_id, auth.jti, false);
           }
           return json({ ok: true });
         } catch {
@@ -2425,11 +2519,32 @@ export default {
         return json({ ok: true });
       }
 
+      if (pathname === '/api/admin/session-policy' && request.method === 'GET') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xem cấu hình phiên.' }, 403);
+        const mins = await getSessionIdleTimeoutMinutes(env.DB);
+        return json({ ok: true, session_idle_timeout_minutes: mins });
+      }
+
+      if (pathname === '/api/admin/session-policy' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình thời gian phiên.' }, 403);
+        try {
+          const body = await request.json().catch(() => ({}));
+          const saved = await setSessionIdleTimeoutMinutes(env.DB, body?.session_idle_timeout_minutes);
+          return json({ ok: true, session_idle_timeout_minutes: saved });
+        } catch {
+          return json({ error: 'Không thể lưu cấu hình thời gian phiên.' }, 400);
+        }
+      }
+
       if (pathname === '/api/admin/sessions' && request.method === 'GET') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xem phiên đăng nhập.' }, 403);
-        const rows = await listActiveAdminSessions(env.DB);
+        const rows = await listAllActiveSessions(env.DB);
+        const idleTimeoutMinutes = await getSessionIdleTimeoutMinutes(env.DB);
         const items = rows.map((r) => ({
           jti: r.jti,
+          role: r.role || 'chat',
+          chat_id: String(r.chat_id || ''),
+          display_name: r.display_name || (r.role === 'admin' ? 'Admin' : `Chat ${r.chat_id}`),
           auth_method: r.auth_method || 'password',
           device_label: r.device_label || parseDeviceLabel(r.user_agent || ''),
           ip_address: r.ip_address || 'Không rõ',
@@ -2438,7 +2553,7 @@ export default {
           expires_at: r.expires_at,
           is_current: Boolean(auth.jti && r.jti === auth.jti),
         }));
-        return json({ items });
+        return json({ items, session_idle_timeout_minutes: idleTimeoutMinutes });
       }
 
       if (pathname === '/api/admin/sessions/revoke-others' && request.method === 'POST') {

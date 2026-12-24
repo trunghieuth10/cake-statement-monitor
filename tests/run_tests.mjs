@@ -3795,10 +3795,87 @@ test('89) Sao lưu R2/S3: SigV4 Web Crypto, validate chống SSRF, parse XML, gi
   assert.ok(html.includes('data-action="r2-delete"'));
 });
 
+test('90) Session idle timeout động (0 = không giới hạn), infinite scroll, tách sub-tab Cài đặt và modal tài khoản/phiên riêng từng user', async () => {
+  const {
+    getSessionIdleTimeoutMinutes,
+    getSessionIdleTimeoutSec,
+    setSessionIdleTimeoutMinutes,
+    validateAndTouchSession,
+  } = await import('../src/db/queries.js');
+  const { renderAppHtml } = await import('../src/ui/page.js');
 
+  const kv = new Map();
+  let sessionRow = {
+    jti: 'jti-test-1',
+    role: 'chat',
+    chat_id: '999',
+    auth_method: 'password',
+    last_activity_at: Math.floor(Date.now() / 1000) - 86400 * 30,
+    expires_at: Math.floor(Date.now() / 1000) + 86400 * 30,
+    revoked_at: null,
+  };
+  const mockDb = {
+    prepare: (sql) => ({
+      bind: (...args) => ({
+        first: async () => {
+          if (sql.includes('FROM app_settings')) {
+            return kv.has(args[0]) ? { value: kv.get(args[0]) } : null;
+          }
+          if (sql.includes('FROM user_sessions')) {
+            return args[0] === sessionRow.jti ? sessionRow : null;
+          }
+          return null;
+        },
+        run: async () => {
+          if (sql.includes('INSERT INTO app_settings')) {
+            kv.set(args[0], args[1]);
+          } else if (sql.includes('UPDATE user_sessions SET last_activity_at')) {
+            sessionRow.last_activity_at = args[0];
+          } else if (sql.includes('UPDATE user_sessions SET revoked_at')) {
+            sessionRow.revoked_at = args[0];
+          }
+          return { meta: { changes: 1 } };
+        },
+        all: async () => ({ results: [] }),
+      }),
+    }),
+  };
 
+  assert.equal(await getSessionIdleTimeoutMinutes(mockDb), 5);
+  assert.equal(await getSessionIdleTimeoutSec(mockDb), 300);
 
+  assert.equal(await setSessionIdleTimeoutMinutes(mockDb, 99999), 10080);
+  assert.equal(await getSessionIdleTimeoutMinutes(mockDb), 10080);
 
+  assert.equal(await setSessionIdleTimeoutMinutes(mockDb, 0), 0);
+  assert.equal(await getSessionIdleTimeoutMinutes(mockDb), 0);
+  assert.equal(await getSessionIdleTimeoutSec(mockDb), 0);
 
+  // When timeout is 0 (unlimited), a session idle for 30 days must remain valid
+  const touched = await validateAndTouchSession(mockDb, 'jti-test-1', Math.floor(Date.now() / 1000));
+  assert.equal(touched?.valid, true, 'Phiên idle lâu ngày phải vẫn hợp lệ khi timeout = 0');
+  assert.equal(sessionRow.revoked_at, null);
 
+  // When timeout is 5 minutes, an idle session beyond 300s must expire
+  await setSessionIdleTimeoutMinutes(mockDb, 5);
+  sessionRow.last_activity_at = Math.floor(Date.now() / 1000) - 600;
+  const expired = await validateAndTouchSession(mockDb, 'jti-test-1', Math.floor(Date.now() / 1000));
+  assert.equal(expired?.valid, false);
+  assert.ok(String(expired?.error || '').includes('5 phút'));
 
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce90', sessionIdleTimeoutMinutes: 0 });
+  assert.ok(html.includes('id="tx-scroll-sentinel"'));
+  assert.ok(html.includes('id="btn-load-more-tx"'));
+  assert.ok(html.includes('settings-subtab-btn'));
+  assert.ok(html.includes('data-settings-group="general"'));
+  assert.ok(html.includes('data-settings-group="security"'));
+  assert.ok(html.includes('data-settings-group="backup"'));
+  assert.ok(html.includes('data-settings-group="system"'));
+  assert.ok(html.includes('id="admin-session-policy-card"'));
+  assert.ok(html.includes('id="btn-open-account"'));
+  assert.ok(html.includes('id="my-account-modal"'));
+  assert.ok(html.includes('/api/me/account'));
+  assert.ok(html.includes('/api/me/sessions'));
+  assert.ok(html.includes('/api/admin/session-policy'));
+  assert.ok(html.includes('data-action="revoke-my-session"'));
+});
