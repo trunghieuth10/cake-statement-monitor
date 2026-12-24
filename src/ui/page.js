@@ -3953,7 +3953,7 @@ export function renderAppHtml(initialContext = {}) {
       highlightPresetBtn('all');
       updateFilterBadge();
       state.page = 1;
-      loadDashboard();
+      scheduleFilterSearch(true);
     });
 
     ['filter-fund', 'filter-from', 'filter-to', 'filter-type', 'filter-sort'].forEach(id => {
@@ -3966,14 +3966,52 @@ export function renderAppHtml(initialContext = {}) {
       });
     });
     let filterInputTimer = null;
+    const FILTER_SEARCH_DEBOUNCE_MS = 700;
+    function scheduleFilterSearch(immediate = false) {
+      clearTimeout(filterInputTimer);
+      filterInputTimer = null;
+      if (immediate) {
+        loadDashboard();
+        return;
+      }
+      filterInputTimer = setTimeout(() => {
+        filterInputTimer = null;
+        loadDashboard();
+      }, FILTER_SEARCH_DEBOUNCE_MS);
+    }
     ['filter-search', 'filter-min-amount', 'filter-max-amount'].forEach(id => {
-      document.getElementById(id).addEventListener('input', () => {
-        if (id === 'filter-search') document.getElementById('col-filter-search').value = document.getElementById('filter-search').value;
-        if (id === 'filter-min-amount') document.getElementById('col-filter-min-amount').value = document.getElementById('filter-min-amount').value;
+      const el = document.getElementById(id);
+      if (!el) return;
+      el.addEventListener('input', (e) => {
+        if (id === 'filter-search') {
+          const colSearch = document.getElementById('col-filter-search');
+          const mobSearch = document.getElementById('mob-filter-search');
+          if (colSearch) colSearch.value = el.value;
+          if (mobSearch) mobSearch.value = el.value;
+        }
+        if (id === 'filter-min-amount') {
+          const colMin = document.getElementById('col-filter-min-amount');
+          const mobMin = document.getElementById('mob-filter-min-amount');
+          if (colMin) colMin.value = el.value;
+          if (mobMin) mobMin.value = el.value;
+        }
+        updateTableHeaderIndicators();
         updateFilterBadge();
         state.page = 1;
-        clearTimeout(filterInputTimer);
-        filterInputTimer = setTimeout(() => loadDashboard(), 260);
+        if (e && e.isComposing) return;
+        scheduleFilterSearch(false);
+      });
+      el.addEventListener('compositionend', () => {
+        updateFilterBadge();
+        state.page = 1;
+        scheduleFilterSearch(false);
+      });
+      el.addEventListener('keydown', (e) => {
+        if (e.key === 'Enter' && !e.isComposing) {
+          e.preventDefault();
+          state.page = 1;
+          scheduleFilterSearch(true);
+        }
       });
     });
 
@@ -4097,7 +4135,7 @@ export function renderAppHtml(initialContext = {}) {
       const colEl = document.getElementById(colId);
       const mainEl = document.getElementById(mainId);
       if (!colEl || !mainEl) return;
-      colEl.addEventListener(ev, () => {
+      colEl.addEventListener(ev, (e) => {
         mainEl.value = colEl.value;
         syncPairs.forEach(([otherId, otherMain]) => {
           if (otherMain === mainId && otherId !== colId) {
@@ -4108,8 +4146,30 @@ export function renderAppHtml(initialContext = {}) {
         updateTableHeaderIndicators();
         updateFilterBadge();
         state.page = 1;
-        loadDashboard();
+        if (ev === 'input') {
+          if (e && e.isComposing) return;
+          scheduleFilterSearch(false);
+        } else {
+          scheduleFilterSearch(true);
+        }
       });
+      if (ev === 'input') {
+        colEl.addEventListener('compositionend', () => {
+          mainEl.value = colEl.value;
+          updateTableHeaderIndicators();
+          updateFilterBadge();
+          state.page = 1;
+          scheduleFilterSearch(false);
+        });
+        colEl.addEventListener('keydown', (e) => {
+          if (e.key === 'Enter' && !e.isComposing) {
+            e.preventDefault();
+            mainEl.value = colEl.value;
+            state.page = 1;
+            scheduleFilterSearch(true);
+          }
+        });
+      }
       mainEl.addEventListener(ev, () => {
         colEl.value = mainEl.value;
         updateTableHeaderIndicators();
