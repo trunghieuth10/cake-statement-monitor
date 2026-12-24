@@ -3,6 +3,9 @@
 
 import { clearHotSettingsCache } from './queries.js';
 import { computeTxHash } from '../cake/parser.js';
+import { encryptSecret, decryptSecret, isEncryptedSecret } from '../auth/crypto.js';
+
+const ENCRYPTED_SETTING_KEYS = new Set(['telegram_bot_token', 'telegram_webhook_secret']);
 
 const BACKUP_FORMAT = 'cake-monitor-backup';
 const BACKUP_VERSION = 2;
@@ -127,7 +130,23 @@ async function selectAllRows(db, table) {
   return results || [];
 }
 
-export async function createFullBackup(db, password = '') {
+async function tryDecryptWithKeys(value, candidateKeys = []) {
+  const raw = String(value ?? '');
+  if (!raw || !isEncryptedSecret(raw)) return { ok: true, value: raw };
+  const tried = new Set();
+  for (const key of candidateKeys) {
+    const k = String(key || '').trim();
+    if (!k || tried.has(k)) continue;
+    tried.add(k);
+    const dec = await decryptSecret(raw, k);
+    if (dec) return { ok: true, value: dec };
+  }
+  return { ok: false, value: raw };
+}
+
+export async function createFullBackup(db, password = '', options = {}) {
+  const masterSecret = String(options?.masterSecret || '').trim();
+  const hasPassword = Boolean(String(password || ''));
   const [
     appSettings,
     cakeSources,
@@ -148,10 +167,34 @@ export async function createFullBackup(db, password = '') {
     selectAllRows(db, 'user_sessions'),
   ]);
 
-  const filteredAppSettings = appSettings.filter((r) => r?.key !== 'admin_initial_password_once');
+  const storedAuthSecret = appSettings.find((r) => r?.key === 'auth_secret' && r?.value)?.value || '';
+  const decryptKeys = [masterSecret, storedAuthSecret].filter(Boolean);
+
+  // Only unwrap at-rest secret ciphertexts when the backup envelope itself is password-encrypted
+  const filteredAppSettings = [];
+  for (const r of appSettings) {
+    if (r?.key === 'admin_initial_password_once') continue;
+    if (hasPassword && ENCRYPTED_SETTING_KEYS.has(r?.key) && r?.value && isEncryptedSecret(r.value)) {
+      const dec = await tryDecryptWithKeys(r.value, decryptKeys);
+      filteredAppSettings.push(dec.ok ? { ...r, value: dec.value } : r);
+    } else {
+      filteredAppSettings.push(r);
+    }
+  }
+
+  const portableCakeSources = [];
+  for (const r of cakeSources) {
+    if (hasPassword && r?.webhook_headers && isEncryptedSecret(r.webhook_headers)) {
+      const dec = await tryDecryptWithKeys(r.webhook_headers, decryptKeys);
+      portableCakeSources.push(dec.ok ? { ...r, webhook_headers: dec.value } : r);
+    } else {
+      portableCakeSources.push(r);
+    }
+  }
+
   const data = {
     app_settings: filteredAppSettings,
-    cake_sources: cakeSources,
+    cake_sources: portableCakeSources,
     transactions,
     bot_users: botUsers,
     share_links: shareLinks,
@@ -165,7 +208,7 @@ export async function createFullBackup(db, password = '') {
     envelope,
     counts: {
       app_settings: filteredAppSettings.length,
-      cake_sources: cakeSources.length,
+      cake_sources: portableCakeSources.length,
       transactions: transactions.length,
       bot_users: botUsers.length,
       share_links: shareLinks.length,
@@ -176,8 +219,9 @@ export async function createFullBackup(db, password = '') {
   };
 }
 
-export async function restoreFullBackup(db, envelope, password = '') {
+export async function restoreFullBackup(db, envelope, password = '', options = {}) {
   const data = await decryptBackupPayload(envelope, password);
+  const callerMasterSecret = String(options?.masterSecret || '').trim();
 
   const appSettings = Array.isArray(data.app_settings) ? data.app_settings : [];
   const cakeSources = Array.isArray(data.cake_sources) ? data.cake_sources : [];
@@ -199,7 +243,11 @@ export async function restoreFullBackup(db, envelope, password = '') {
   }
 
   const currentAuthSecretRow = await db.prepare(`SELECT value FROM app_settings WHERE key = 'auth_secret'`).first();
-  const hasBackupAuthSecret = appSettings.some((r) => r && r.key === 'auth_secret' && r.value);
+  const backupAuthSecret = String(appSettings.find((r) => r && r.key === 'auth_secret' && r.value)?.value || '').trim();
+  const hasBackupAuthSecret = Boolean(backupAuthSecret);
+  const targetMasterSecret = callerMasterSecret || backupAuthSecret || String(currentAuthSecretRow?.value || '').trim();
+  const decryptKeys = [backupAuthSecret, currentAuthSecretRow?.value, callerMasterSecret].filter(Boolean);
+  let undecryptableSecrets = 0;
 
   // Build delete statements first; all deletes + inserts will execute atomically in a single db.batch() transaction
   const deleteStmts = [
@@ -217,13 +265,26 @@ export async function restoreFullBackup(db, envelope, password = '') {
 
   const nowSec = Math.floor(Date.now() / 1000);
 
-  // 1. app_settings
+  // 1. app_settings (re-encrypt Telegram secrets to target server masterSecret)
   const settingStmts = [];
   for (const r of appSettings) {
     if (!r?.key) continue;
+    let val = String(r.value ?? '');
+    if (ENCRYPTED_SETTING_KEYS.has(r.key) && val && targetMasterSecret) {
+      if (isEncryptedSecret(val)) {
+        const dec = await tryDecryptWithKeys(val, decryptKeys);
+        if (dec.ok) {
+          val = await encryptSecret(dec.value, targetMasterSecret);
+        } else {
+          undecryptableSecrets += 1;
+        }
+      } else {
+        val = await encryptSecret(val, targetMasterSecret);
+      }
+    }
     settingStmts.push(
       db.prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
-        .bind(String(r.key), String(r.value ?? ''), Number(r.updated_at || nowSec))
+        .bind(String(r.key), val, Number(r.updated_at || nowSec))
     );
   }
   if (!hasBackupAuthSecret && currentAuthSecretRow?.value) {
@@ -249,6 +310,19 @@ export async function restoreFullBackup(db, envelope, password = '') {
     }
     used.add(jobNo);
     encodedIdBySourceId.set(Number(r.id), String(r.encoded_id));
+    let webhookHeadersVal = r.webhook_headers ?? null;
+    if (webhookHeadersVal && targetMasterSecret) {
+      if (isEncryptedSecret(webhookHeadersVal)) {
+        const dec = await tryDecryptWithKeys(webhookHeadersVal, decryptKeys);
+        if (dec.ok) {
+          webhookHeadersVal = await encryptSecret(dec.value, targetMasterSecret);
+        } else {
+          undecryptableSecrets += 1;
+        }
+      } else {
+        webhookHeadersVal = await encryptSecret(String(webhookHeadersVal), targetMasterSecret);
+      }
+    }
 
     sourceStmts.push(
       db.prepare(`
@@ -288,7 +362,7 @@ export async function restoreFullBackup(db, envelope, password = '') {
         r.last_error ?? null,
         Number(r.consecutive_errors || 0),
         r.webhook_url ?? null,
-        r.webhook_headers ?? null,
+        webhookHeadersVal,
         r.last_webhook_status ?? null,
         Number(r.created_at || nowSec),
         Number(r.updated_at || nowSec)
@@ -512,6 +586,7 @@ export async function restoreFullBackup(db, envelope, password = '') {
       admin_passkeys: pkStmts.length,
       scan_logs: logStmts.length,
       user_sessions: sessionStmts.length,
+      undecryptable_secrets: undecryptableSecrets,
     },
   };
 }

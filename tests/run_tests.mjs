@@ -3459,4 +3459,70 @@ test('83) Backup/Restore bao gồm user_sessions, tính lại tx_hash chuẩn v�
   assert.equal(sessionDelete, undefined, 'Backup cũ không có user_sessions không được xóa phiên hiện tại');
 });
 
+test('84) Backup/Restore chuyển server khác AUTH_SECRET vẫn giữ nguyên Telegram Bot Token, Webhook Secret và Webhook Headers', async () => {
+  const { createFullBackup, restoreFullBackup } = await import('../src/db/backup.js');
+  const { encryptSecret, decryptSecret } = await import('../src/auth/crypto.js');
+
+  const masterA = 'server-a-master-secret-key';
+  const masterB = 'server-b-master-secret-key';
+  const encBotTokenA = await encryptSecret('123456:BOT_TOKEN_A', masterA);
+  const encWhSecretA = await encryptSecret('wh-secret-a', masterA);
+  const encWhHeadersA = await encryptSecret(JSON.stringify([{ key: 'X-Api-Key', value: 'key-a' }]), masterA);
+
+  const tablesA = {
+    app_settings: [
+      { key: 'telegram_bot_token', value: encBotTokenA, updated_at: 100 },
+      { key: 'telegram_webhook_secret', value: encWhSecretA, updated_at: 100 },
+      { key: 'telegram_admin_users', value: '["554395315"]', updated_at: 100 },
+    ],
+    cake_sources: [
+      { id: 1, chat_id: '123', encoded_id: 'EncTestFund_123456', job_no: 1, webhook_headers: encWhHeadersA },
+    ],
+    transactions: [],
+    bot_users: [],
+    share_links: [],
+    admin_passkeys: [],
+    scan_logs: [],
+    user_sessions: [],
+  };
+
+  const dbA = {
+    prepare: (sql) => ({
+      sql,
+      async all() {
+        const m = sql.match(/FROM\s+(\w+)/i);
+        return { results: m ? (tablesA[m[1]] || []) : [] };
+      },
+      async first() { return null; },
+      bind: (...args) => ({ sql, args }),
+    }),
+    async batch() { return []; },
+  };
+
+  const { envelope } = await createFullBackup(dbA, 'StrongBackupPass!123', { masterSecret: masterA });
+
+  let restoredBatch = [];
+  const dbB = {
+    prepare: (sql) => ({
+      sql,
+      async all() { return { results: [] }; },
+      async first() { return { value: masterB }; },
+      bind: (...args) => ({ sql, args }),
+    }),
+    async batch(stmts) { restoredBatch = stmts; return []; },
+  };
+
+  const { counts } = await restoreFullBackup(dbB, envelope, 'StrongBackupPass!123', { masterSecret: masterB });
+  assert.equal(counts.undecryptable_secrets, 0);
+
+  const botTokenStmt = restoredBatch.find((s) => s.sql?.includes('INTO app_settings') && s.args?.[0] === 'telegram_bot_token');
+  const whSecretStmt = restoredBatch.find((s) => s.sql?.includes('INTO app_settings') && s.args?.[0] === 'telegram_webhook_secret');
+  const sourceStmt = restoredBatch.find((s) => s.sql?.includes('INTO cake_sources'));
+
+  assert.equal(await decryptSecret(botTokenStmt.args[1], masterB), '123456:BOT_TOKEN_A');
+  assert.equal(await decryptSecret(whSecretStmt.args[1], masterB), 'wh-secret-a');
+  assert.equal(await decryptSecret(sourceStmt.args[27], masterB), JSON.stringify([{ key: 'X-Api-Key', value: 'key-a' }]));
+});
+
+
 

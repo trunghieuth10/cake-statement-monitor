@@ -1523,7 +1523,8 @@ export default {
           if (password.length < 8) {
             return json({ error: 'Bắt buộc nhập mật khẩu sao lưu (tối thiểu 8 ký tự) để mã hóa bảo vệ dữ liệu nhạy cảm.' }, 400);
           }
-          const { envelope, counts } = await createFullBackup(env.DB, password);
+          const masterSecret = await getOrInitAuthSecret(env);
+          const { envelope, counts } = await createFullBackup(env.DB, password, { masterSecret });
           const vnNow = new Date(Date.now() + 7 * 3600 * 1000);
           const pad = (n) => String(n).padStart(2, '0');
           const ts = `${vnNow.getUTCFullYear()}-${pad(vnNow.getUTCMonth() + 1)}-${pad(vnNow.getUTCDate())}_${pad(vnNow.getUTCHours())}-${pad(vnNow.getUTCMinutes())}-${pad(vnNow.getUTCSeconds())}`;
@@ -1543,7 +1544,8 @@ export default {
           if (!envelope || typeof envelope !== 'object') {
             return json({ error: 'Vui lòng chọn tệp sao lưu JSON hợp lệ.' }, 400);
           }
-          const { counts } = await restoreFullBackup(env.DB, envelope, password);
+          const masterSecret = await getOrInitAuthSecret(env);
+          const { counts } = await restoreFullBackup(env.DB, envelope, password, { masterSecret });
           return json({ ok: true, counts });
         } catch (err) {
           return json({ error: err instanceof Error ? err.message : 'Không thể phục hồi dữ liệu.' }, Number(err?.status) || 400);
