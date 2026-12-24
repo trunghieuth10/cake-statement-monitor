@@ -1868,6 +1868,87 @@ export async function deleteTransaction(db, txId, chatId = null) {
     .run();
 }
 
+export async function deleteTransactionsBulk(db, txIds = [], chatId = null, options = {}) {
+  const uniqueIds = [...new Set(
+    (Array.isArray(txIds) ? txIds : [])
+      .map((x) => Number(x))
+      .filter((x) => Number.isInteger(x) && x > 0)
+  )].slice(0, 500);
+
+  if (!uniqueIds.length) {
+    return { deletedCount: 0, affectedSourceIds: [], resetSync: false };
+  }
+
+  const affectedSet = new Set();
+  for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    let findSql = `SELECT DISTINCT source_id FROM transactions WHERE id IN (${placeholders})`;
+    const findParams = [...chunk];
+    if (chatId !== null) {
+      findSql += ' AND chat_id = ?';
+      findParams.push(String(chatId));
+    }
+    const { results } = await db.prepare(findSql).bind(...findParams).all();
+    for (const r of results || []) {
+      if (r?.source_id) affectedSet.add(Number(r.source_id));
+    }
+  }
+
+  let deletedCount = 0;
+  for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
+    const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    let delSql = `DELETE FROM transactions WHERE id IN (${placeholders})`;
+    const delParams = [...chunk];
+    if (chatId !== null) {
+      delSql += ' AND chat_id = ?';
+      delParams.push(String(chatId));
+    }
+    const res = await db.prepare(delSql).bind(...delParams).run();
+    deletedCount += Number(res?.meta?.changes || 0);
+  }
+
+  const affectedSourceIds = [...affectedSet];
+  const resetSync = Boolean(options?.resetSync);
+  if (resetSync && affectedSourceIds.length > 0) {
+    const stmts = affectedSourceIds.map((sid) =>
+      chatId !== null
+        ? db.prepare(`UPDATE cake_sources SET is_initial_sync = 1, backfill_cursor = NULL, backfill_done = 0, last_scan_at = NULL, updated_at = unixepoch() WHERE id = ? AND chat_id = ?`).bind(sid, String(chatId))
+        : db.prepare(`UPDATE cake_sources SET is_initial_sync = 1, backfill_cursor = NULL, backfill_done = 0, last_scan_at = NULL, updated_at = unixepoch() WHERE id = ?`).bind(sid)
+    );
+    await db.batch(stmts);
+  }
+
+  return { deletedCount, affectedSourceIds, resetSync: resetSync && affectedSourceIds.length > 0 };
+}
+
+export async function clearSourceTransactions(db, sourceId, chatId = null, options = {}) {
+  const sid = Number(sourceId);
+  if (!Number.isInteger(sid) || sid <= 0) {
+    return { deletedCount: 0, affectedSourceIds: [], resetSync: false };
+  }
+  let delSql = `DELETE FROM transactions WHERE source_id = ?`;
+  const delParams = [sid];
+  if (chatId !== null) {
+    delSql += ' AND chat_id = ?';
+    delParams.push(String(chatId));
+  }
+  const res = await db.prepare(delSql).bind(...delParams).run();
+  const deletedCount = Number(res?.meta?.changes || 0);
+
+  const resetSync = Boolean(options?.resetSync);
+  if (resetSync) {
+    if (chatId !== null) {
+      await db.prepare(`UPDATE cake_sources SET is_initial_sync = 1, backfill_cursor = NULL, backfill_done = 0, last_scan_at = NULL, updated_at = unixepoch() WHERE id = ? AND chat_id = ?`).bind(sid, String(chatId)).run();
+    } else {
+      await db.prepare(`UPDATE cake_sources SET is_initial_sync = 1, backfill_cursor = NULL, backfill_done = 0, last_scan_at = NULL, updated_at = unixepoch() WHERE id = ?`).bind(sid).run();
+    }
+  }
+
+  return { deletedCount, affectedSourceIds: [sid], resetSync };
+}
+
 export const SESSION_IDLE_TIMEOUT_SEC = 300; // 5 phút không hoạt động tự hết hạn
 
 export async function createSession(db, {

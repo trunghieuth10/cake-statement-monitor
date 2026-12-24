@@ -3524,5 +3524,54 @@ test('84) Backup/Restore chuyển server khác AUTH_SECRET vẫn giữ nguyên T
   assert.equal(await decryptSecret(sourceStmt.args[27], masterB), JSON.stringify([{ key: 'X-Api-Key', value: 'key-a' }]));
 });
 
+test('85) Xóa giao dịch hàng loạt / xóa toàn bộ quỹ để bot pull lại (deleteTransactionsBulk, clearSourceTransactions, UI modal)', async () => {
+  const { deleteTransactionsBulk, clearSourceTransactions } = await import('../src/db/queries.js');
+  const executed = [];
+  const mockDb = {
+    prepare: (sql) => ({
+      sql,
+      bind: (...args) => ({
+        sql,
+        args,
+        async all() {
+          executed.push({ op: 'all', sql, args });
+          return { results: [{ source_id: 7 }, { source_id: 9 }] };
+        },
+        async run() {
+          executed.push({ op: 'run', sql, args });
+          return { meta: { changes: 2 } };
+        },
+      }),
+    }),
+    async batch(stmts) {
+      executed.push({ op: 'batch', count: stmts.length, stmts });
+      return [];
+    },
+  };
+
+  const bulkRes = await deleteTransactionsBulk(mockDb, [10, 11, 10, -1, 'bad'], '555', { resetSync: true });
+  assert.equal(bulkRes.deletedCount, 2);
+  assert.deepEqual(bulkRes.affectedSourceIds, [7, 9]);
+  assert.equal(bulkRes.resetSync, true);
+  assert.ok(executed.some((e) => e.op === 'run' && e.sql.includes('DELETE FROM transactions WHERE id IN') && e.sql.includes('AND chat_id = ?')));
+  assert.ok(executed.some((e) => e.op === 'batch' && e.count === 2 && e.stmts[0].sql.includes('is_initial_sync = 1')));
+
+  executed.length = 0;
+  const clearRes = await clearSourceTransactions(mockDb, 7, null, { resetSync: true });
+  assert.equal(clearRes.deletedCount, 2);
+  assert.deepEqual(clearRes.affectedSourceIds, [7]);
+  assert.equal(clearRes.resetSync, true);
+  assert.ok(executed.some((e) => e.op === 'run' && e.sql.includes('DELETE FROM transactions WHERE source_id = ?')));
+  assert.ok(executed.some((e) => e.op === 'run' && e.sql.includes('UPDATE cake_sources SET is_initial_sync = 1')));
+
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce85' });
+  assert.ok(html.includes('id="btn-open-bulk-delete"'));
+  assert.ok(html.includes('id="tx-delete-modal"'));
+  assert.ok(html.includes('/api/transactions/delete-bulk'));
+  assert.ok(html.includes('id="bulk-delete-reset-sync"'));
+  assert.ok(html.includes('id="bulk-delete-clear-fund"'));
+});
+
+
 
 

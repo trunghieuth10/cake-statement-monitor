@@ -27,6 +27,8 @@ import {
   getTransactionById,
   updateTransaction,
   deleteTransaction,
+  deleteTransactionsBulk,
+  clearSourceTransactions,
   createSession,
   validateAndTouchSession,
   revokeSession,
@@ -2727,6 +2729,50 @@ export default {
           }, sentCount > 0 ? 200 : 400);
         } catch (err) {
           return json({ error: err?.message || 'Không thể gửi lại giao dịch.' }, 400);
+        }
+      }
+
+      if (pathname === '/api/transactions/delete-bulk' && request.method === 'POST') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền xóa giao dịch.' }, 403);
+        try {
+          const body = await request.json();
+          const resetSync = Boolean(body?.reset_sync);
+          const ownerScope = isAdmin ? null : auth.chat_id;
+
+          if (body?.clear_all === true) {
+            const sourceId = Number(body?.source_id);
+            if (!Number.isInteger(sourceId) || sourceId <= 0) {
+              return json({ error: 'Vui lòng chọn đúng 1 quỹ cần xóa giao dịch.' }, 400);
+            }
+            const src = isAdmin
+              ? await getSourceByIdAdmin(env.DB, sourceId)
+              : await getSourceById(env.DB, sourceId, auth.chat_id);
+            if (!src) return json({ error: 'Không tìm thấy quỹ cần xóa giao dịch.' }, 404);
+            const result = await clearSourceTransactions(env.DB, sourceId, ownerScope, { resetSync });
+            return json({
+              ok: true,
+              deleted_count: result.deletedCount,
+              affected_source_ids: result.affectedSourceIds,
+              reset_sync: result.resetSync,
+            });
+          }
+
+          const rawIds = Array.isArray(body?.ids) ? body.ids : [];
+          if (!rawIds.length) {
+            return json({ error: 'Vui lòng chọn ít nhất 1 giao dịch cần xóa.' }, 400);
+          }
+          if (rawIds.length > 500) {
+            return json({ error: 'Mỗi lần xóa tối đa 500 giao dịch.' }, 400);
+          }
+          const result = await deleteTransactionsBulk(env.DB, rawIds, ownerScope, { resetSync });
+          return json({
+            ok: true,
+            deleted_count: result.deletedCount,
+            affected_source_ids: result.affectedSourceIds,
+            reset_sync: result.resetSync,
+          });
+        } catch (err) {
+          return json({ error: err?.message || 'Không thể xóa giao dịch.' }, 400);
         }
       }
 

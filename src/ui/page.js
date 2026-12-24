@@ -285,9 +285,12 @@ export function renderAppHtml(initialContext = {}) {
               <h2 class="text-sm font-bold text-slate-900">Chi tiết giao dịch</h2>
               <p id="tx-table-subtitle" class="text-xs text-slate-500">0 giao dịch</p>
             </div>
-            <div class="grid grid-cols-3 md:flex md:flex-wrap md:items-center gap-1.5 md:gap-2">
+            <div class="grid grid-cols-2 sm:grid-cols-4 md:flex md:flex-wrap md:items-center gap-1.5 md:gap-2">
               <button id="btn-open-resend" type="button" class="px-2.5 py-2 md:px-3 rounded-xl border border-amber-200 bg-amber-50 hover:bg-amber-100 text-xs font-semibold text-amber-800 whitespace-nowrap truncate">
                 Gửi lại
+              </button>
+              <button id="btn-open-bulk-delete" type="button" class="px-2.5 py-2 md:px-3 rounded-xl border border-rose-200 bg-rose-50 hover:bg-rose-100 text-xs font-semibold text-rose-700 whitespace-nowrap truncate">
+                Xóa
               </button>
               <button id="btn-open-import" type="button" class="px-2.5 py-2 md:px-3 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-xs font-semibold text-indigo-700 whitespace-nowrap truncate">
                 + Import cũ
@@ -1389,6 +1392,38 @@ export function renderAppHtml(initialContext = {}) {
     </div>
   </div>
 
+  <!-- Modal: Bulk Delete Transactions (for re-pulling from Cake) -->
+  <div id="tx-delete-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
+    <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-md w-full p-6">
+      <div class="flex items-center justify-between mb-3">
+        <h3 class="text-base font-bold text-slate-900">Xóa giao dịch để bot pull lại</h3>
+        <button type="button" id="btn-close-delete-modal" class="text-slate-400 hover:text-slate-600 text-lg font-bold">&times;</button>
+      </div>
+      <div class="space-y-3 text-sm text-slate-700">
+        <p id="bulk-delete-summary" class="text-xs text-slate-600">Đã chọn 0 giao dịch.</p>
+
+        <label id="bulk-delete-clear-fund-wrap" class="hidden flex items-start gap-2 p-3 rounded-xl border border-rose-200 bg-rose-50/70 text-xs text-rose-800 cursor-pointer">
+          <input id="bulk-delete-clear-fund" type="checkbox" class="mt-0.5 w-4 h-4 rounded border-rose-300 text-rose-600" />
+          <span>Xóa <strong>toàn bộ</strong> giao dịch của quỹ đang lọc (<span id="bulk-delete-fund-name" class="font-semibold"></span>) để tải lại từ đầu.</span>
+        </label>
+
+        <label class="flex items-start gap-2 p-3 rounded-xl border border-slate-200 bg-slate-50 text-xs text-slate-700 cursor-pointer">
+          <input id="bulk-delete-reset-sync" type="checkbox" class="mt-0.5 w-4 h-4 rounded border-slate-300 text-cake-600" />
+          <span>Đặt lại mốc đồng bộ quỹ (để bot <strong>pull lại lịch sử từ trang đầu</strong> khi quét, không gửi lại thông báo cũ).</span>
+        </label>
+
+        <p class="text-[11px] text-slate-500">
+          Nếu chỉ xóa vài giao dịch mới nhất và <strong>không</strong> tích ô đặt lại đồng bộ, lượt bấm <strong>Quét ngay</strong> tiếp theo sẽ pull lại và gửi thông báo như giao dịch mới.
+        </p>
+
+        <div class="flex items-center justify-end gap-2 pt-2">
+          <button type="button" id="btn-cancel-delete-modal" class="px-4 py-2 rounded-xl border border-slate-200 text-sm font-medium">Hủy</button>
+          <button type="button" id="btn-confirm-bulk-delete" class="px-4 py-2 rounded-xl bg-rose-600 hover:bg-rose-700 text-white text-sm font-semibold">Xác nhận xóa</button>
+        </div>
+      </div>
+    </div>
+  </div>
+
   <!-- Modal: Import Historical Transactions -->
   <div id="tx-import-modal" class="hidden fixed inset-0 z-50 bg-slate-900/50 flex items-center justify-center p-4">
     <div class="bg-white border border-slate-200 rounded-2xl shadow-xl max-w-lg w-full p-6 max-h-[90vh] overflow-y-auto">
@@ -1986,6 +2021,7 @@ export function renderAppHtml(initialContext = {}) {
         logoutBtn.classList.add('hidden');
         document.getElementById('btn-open-import').classList.add('hidden');
         document.getElementById('btn-open-resend').classList.add('hidden');
+        document.getElementById('btn-open-bulk-delete').classList.add('hidden');
         document.getElementById('th-tx-select').classList.add('hidden');
         document.getElementById('mob-select-all-wrap')?.classList.add('hidden');
         document.getElementById('th-tx-select-filter').classList.add('hidden');
@@ -2004,6 +2040,7 @@ export function renderAppHtml(initialContext = {}) {
         logoutBtn.classList.remove('hidden');
         document.getElementById('btn-open-import').classList.remove('hidden');
         document.getElementById('btn-open-resend').classList.remove('hidden');
+        document.getElementById('btn-open-bulk-delete').classList.remove('hidden');
         document.getElementById('th-tx-select').classList.remove('hidden');
         document.getElementById('mob-select-all-wrap')?.classList.remove('hidden');
         document.getElementById('th-tx-select-filter').classList.remove('hidden');
@@ -2042,6 +2079,7 @@ export function renderAppHtml(initialContext = {}) {
         logoutBtn.classList.remove('hidden');
         document.getElementById('btn-open-import').classList.remove('hidden');
         document.getElementById('btn-open-resend').classList.remove('hidden');
+        document.getElementById('btn-open-bulk-delete').classList.remove('hidden');
         document.getElementById('th-tx-select').classList.remove('hidden');
         document.getElementById('mob-select-all-wrap')?.classList.remove('hidden');
         document.getElementById('th-tx-select-filter').classList.remove('hidden');
@@ -4000,9 +4038,107 @@ export function renderAppHtml(initialContext = {}) {
 
     function updateResendButtonLabel() {
       const btn = document.getElementById('btn-open-resend');
+      const delBtn = document.getElementById('btn-open-bulk-delete');
       const count = state.selectedTxIds.size;
-      btn.textContent = count > 0 ? 'Gửi lại (' + count + ')' : 'Gửi lại';
+      if (btn) btn.textContent = count > 0 ? 'Gửi lại (' + count + ')' : 'Gửi lại';
+      if (delBtn) delBtn.textContent = count > 0 ? 'Xóa (' + count + ')' : 'Xóa';
     }
+
+    const closeBulkDeleteModal = () => {
+      document.getElementById('tx-delete-modal')?.classList.add('hidden');
+    };
+    document.getElementById('btn-close-delete-modal')?.addEventListener('click', closeBulkDeleteModal);
+    document.getElementById('btn-cancel-delete-modal')?.addEventListener('click', closeBulkDeleteModal);
+
+    function syncBulkDeleteSummary() {
+      const clearFundCb = document.getElementById('bulk-delete-clear-fund');
+      const summary = document.getElementById('bulk-delete-summary');
+      const fundFilter = document.getElementById('filter-fund')?.value;
+      const src = fundFilter && fundFilter !== 'all'
+        ? state.sources.find((s) => Number(s.id) === Number(fundFilter))
+        : null;
+      if (clearFundCb?.checked && src) {
+        summary.textContent = 'Sẽ xóa toàn bộ giao dịch của quỹ "' + (src.alias_name || ('Quỹ #' + src.id)) + '".';
+      } else {
+        summary.textContent = 'Đang chọn ' + state.selectedTxIds.size + ' giao dịch để xóa.';
+      }
+    }
+
+    document.getElementById('bulk-delete-clear-fund')?.addEventListener('change', (e) => {
+      if (e.target.checked) {
+        const resetCb = document.getElementById('bulk-delete-reset-sync');
+        if (resetCb) resetCb.checked = true;
+      }
+      syncBulkDeleteSummary();
+    });
+
+    document.getElementById('btn-open-bulk-delete')?.addEventListener('click', () => {
+      const fundFilter = document.getElementById('filter-fund')?.value;
+      const src = fundFilter && fundFilter !== 'all'
+        ? state.sources.find((s) => Number(s.id) === Number(fundFilter))
+        : null;
+      if (!state.selectedTxIds.size && !src) {
+        toast('Hãy tích chọn giao dịch cần xóa hoặc lọc theo 1 quỹ cụ thể.', true);
+        return;
+      }
+      const clearWrap = document.getElementById('bulk-delete-clear-fund-wrap');
+      const clearCb = document.getElementById('bulk-delete-clear-fund');
+      const resetCb = document.getElementById('bulk-delete-reset-sync');
+      if (src) {
+        clearWrap?.classList.remove('hidden');
+        document.getElementById('bulk-delete-fund-name').textContent = src.alias_name || ('Quỹ #' + src.id);
+        clearCb.checked = state.selectedTxIds.size === 0;
+        resetCb.checked = clearCb.checked;
+      } else {
+        clearWrap?.classList.add('hidden');
+        clearCb.checked = false;
+        resetCb.checked = false;
+      }
+      syncBulkDeleteSummary();
+      document.getElementById('tx-delete-modal')?.classList.remove('hidden');
+    });
+
+    document.getElementById('btn-confirm-bulk-delete')?.addEventListener('click', async () => {
+      const confirmBtn = document.getElementById('btn-confirm-bulk-delete');
+      const clearAll = Boolean(document.getElementById('bulk-delete-clear-fund')?.checked);
+      const resetSync = Boolean(document.getElementById('bulk-delete-reset-sync')?.checked);
+      const fundFilter = document.getElementById('filter-fund')?.value;
+      const payload = clearAll && fundFilter && fundFilter !== 'all'
+        ? { clear_all: true, source_id: Number(fundFilter), reset_sync: resetSync }
+        : { ids: [...state.selectedTxIds], reset_sync: resetSync };
+
+      if (!payload.clear_all && (!payload.ids || !payload.ids.length)) {
+        toast('Vui lòng chọn ít nhất 1 giao dịch.', true);
+        return;
+      }
+      if (payload.clear_all && !confirm('Chắc chắn xóa TOÀN BỘ giao dịch của quỹ đang lọc? Hành động này không thể hoàn tác.')) {
+        return;
+      }
+
+      confirmBtn.disabled = true;
+      try {
+        const res = await api('/api/transactions/delete-bulk', {
+          method: 'POST',
+          body: JSON.stringify(payload),
+        });
+        state.selectedTxIds.clear();
+        const selAll = document.getElementById('tx-select-all');
+        const selAllMob = document.getElementById('tx-select-all-mobile');
+        if (selAll) selAll.checked = false;
+        if (selAllMob) selAllMob.checked = false;
+        updateResendButtonLabel();
+        closeBulkDeleteModal();
+        toast(
+          'Đã xóa ' + Number(res.deleted_count || 0) + ' giao dịch' +
+          (res.reset_sync ? ' và đặt lại đồng bộ quỹ. Bấm Quét ngay để bot pull lại.' : '.')
+        );
+        await loadDashboard();
+      } catch (err) {
+        toast(err.message || 'Không thể xóa giao dịch.', true);
+      } finally {
+        confirmBtn.disabled = false;
+      }
+    });
 
     window.toggleTxSelect = (id, checked) => {
       if (checked) state.selectedTxIds.add(Number(id));
