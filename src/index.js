@@ -1,6 +1,6 @@
 // src/index.js
 
-import { extractEncodedId, fetchCakeStatement, parseFlexibleTime, parseCsvImport, computeTxHash } from './cake/parser.js';
+import { extractEncodedId, fetchCakeStatement, normalizeGatewayPayload, parseFlexibleTime, parseCsvImport, computeTxHash } from './cake/parser.js';
 import {
   ensureSchema,
   upsertCakeSource,
@@ -76,7 +76,7 @@ import {
   normalizeWebhookHeaders,
 } from './db/queries.js';
 import { createFullBackup, restoreFullBackup } from './db/backup.js';
-import { runScheduledScan, scanSingleSource, backfillSourceHistory } from './cron/scanner.js';
+import { runScheduledScan, scanSingleSource, applyStatementToSource, backfillSourceHistory } from './cron/scanner.js';
 import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
 import {
   generateChallenge,
@@ -149,7 +149,7 @@ export function buildHtmlCsp(nonce = '') {
     scriptSrc,
     "style-src 'self' 'unsafe-inline'",
     "img-src 'self' data:",
-    "connect-src 'self'",
+    "connect-src 'self' https://gw.cake.vn",
     "base-uri 'none'",
     "object-src 'none'",
     "form-action 'self'",
@@ -2493,6 +2493,27 @@ export default {
           notifyCallback: (ev) => sendNotifyEvent(env, ev),
         });
         return json(res.results?.[0] || { ok: false, error: 'Source not found' });
+      }
+
+      const syncBrowserMatch = pathname.match(/^\/api\/sources\/(\d+)\/sync-browser$/);
+      if (syncBrowserMatch && request.method === 'POST') {
+        if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền đồng bộ.' }, 403);
+        const sid = Number(syncBrowserMatch[1]);
+        const source = isAdmin
+          ? await getSourceByIdAdmin(env.DB, sid)
+          : await getSourceById(env.DB, sid, auth.chat_id);
+        if (!source) return json({ error: 'Không tìm thấy quỹ.' }, 404);
+        try {
+          const body = await readJsonBodyWithLimit(request, MAX_IMPORT_BODY_BYTES);
+          const statement = await normalizeGatewayPayload(source.encoded_id, body, { maxItems: 100 });
+          const result = await applyStatementToSource(env, source, statement, {
+            notifyCallback: (ev) => sendNotifyEvent(env, ev),
+            sendInitialSummary: false,
+          });
+          return json({ ...result, via: 'browser', skippedCount: statement.skipped || 0 });
+        } catch (err) {
+          return json({ error: err?.message || 'Không thể đồng bộ dữ liệu từ trình duyệt.' }, Number(err?.status) || 400);
+        }
       }
 
       if (pathname === '/api/scan' && request.method === 'POST') {

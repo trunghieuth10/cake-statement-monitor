@@ -3,7 +3,7 @@
 const CAKE_STATEMENT_ORIGIN = 'https://statement.cake.vn';
 const CAKE_GW_ENDPOINT = 'https://gw.cake.vn/public/user-group-account/statement';
 // Base64 of {"mambu":{"0":{"limit":15,"offset":0,"total_item":0}}}
-const CAKE_INITIAL_NEXT_PAGE =
+export const CAKE_INITIAL_NEXT_PAGE =
   'eyJtYW1idSI6eyIwIjp7ImxpbWl0IjoxNSwib2Zmc2V0IjowLCJ0b3RhbF9pdGVtIjowfX19';
 const ENCODED_ID_REGEX = /^[A-Za-z0-9_-]{8,128}$/;
 const INITIAL_DATA_SCRIPT_REGEX =
@@ -248,6 +248,49 @@ async function normalizeTransaction(encodedId, rawTx) {
     timeIso: parsedTime.iso,
     timestampMs: parsedTime.timestamp,
     txTimestamp: parsedTime.timestampSec,
+  };
+}
+
+/**
+ * Chuẩn hóa & xác thực payload JSON gửi từ trình duyệt user (đã gọi trực tiếp gw.cake.vn).
+ */
+export async function normalizeGatewayPayload(encodedId, payload, { maxItems = 100 } = {}) {
+  const data = payload?.data ?? payload;
+  if (!data || !Array.isArray(data.transactions)) {
+    throw new Error('Payload giao dịch không hợp lệ (thiếu mảng transactions).');
+  }
+  const cap = Math.max(1, Math.min(200, Number(maxItems || 100)));
+  const rawList = data.transactions.slice(0, cap);
+  const seen = new Set();
+  const transactions = [];
+  let skipped = 0;
+
+  for (const rawTx of rawList) {
+    if (!rawTx || typeof rawTx !== 'object') {
+      skipped += 1;
+      continue;
+    }
+    try {
+      const tx = await normalizeTransaction(encodedId, rawTx);
+      if (!seen.has(tx.txHash)) {
+        seen.add(tx.txHash);
+        transactions.push(tx);
+      }
+    } catch {
+      skipped += 1;
+    }
+  }
+
+  return {
+    encodedId,
+    groupInfo: data.group_info && typeof data.group_info === 'object' ? data.group_info : null,
+    transactions,
+    skipped,
+    pagesFetched: 1,
+    stoppedEarly: false,
+    nextCursor: typeof data.next_page === 'string' && data.next_page.trim() ? data.next_page.trim() : null,
+    hasMore: Boolean(typeof data.next_page === 'string' && data.next_page.trim()),
+    partialError: null,
   };
 }
 

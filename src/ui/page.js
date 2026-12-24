@@ -2606,7 +2606,7 @@ export function renderAppHtml(initialContext = {}) {
               <div class="text-slate-500">Gửi thông báo tới:</div>
               <div class="font-medium text-slate-800 mt-0.5">\${notifyTargetHtml}</div>
             </div>
-            \${s.last_error ? \`<div class="sm:col-span-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-rose-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"><div><strong>Lỗi quét (\${Number(s.consecutive_errors || 0)}/\${Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3))}):</strong> \${esc(s.last_error)}</div><button type="button" data-action="source-edit" data-id="\${Number(s.id)}" data-focus="url" class="shrink-0 px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold">Cập nhật URL mới</button></div>\` : ''}
+            \${s.last_error ? \`<div class="sm:col-span-2 rounded-lg border border-rose-200 bg-rose-50 px-2.5 py-2 text-rose-700 flex flex-col sm:flex-row sm:items-center sm:justify-between gap-2"><div><strong>Lỗi quét (\${Number(s.consecutive_errors || 0)}/\${Math.max(1, Number(s.max_consecutive_scan_errors || state.maxConsecutiveScanErrors || 3))}):</strong> \${esc(s.last_error)}</div><div class="flex flex-wrap items-center gap-1.5 shrink-0"><button type="button" data-action="source-browser-scan" data-id="\${Number(s.id)}" class="px-2.5 py-1 rounded-lg border border-indigo-200 bg-white hover:bg-indigo-50 text-indigo-700 text-[11px] font-semibold">Quét bằng trình duyệt</button><button type="button" data-action="source-edit" data-id="\${Number(s.id)}" data-focus="url" class="px-2.5 py-1 rounded-lg bg-rose-600 hover:bg-rose-700 text-white text-[11px] font-semibold">Cập nhật URL mới</button></div></div>\` : ''}
           </div>
           <div class="flex flex-wrap items-center gap-2 text-xs">
             <button data-action="source-edit" data-id="\${Number(s.id)}" class="px-2.5 py-1.5 rounded-lg border border-cake-200 text-cake-700 bg-cake-50 hover:bg-cake-100 font-medium">Sửa</button>
@@ -2980,6 +2980,130 @@ export function renderAppHtml(initialContext = {}) {
       });
     };
 
+    const BROWSER_SYNC_CURSOR_OFFSET_0 = 'eyJtYW1idSI6eyIwIjp7ImxpbWl0IjoxNSwib2Zmc2V0IjowLCJ0b3RhbF9pdGVtIjowfX19';
+    const BROWSER_SYNC_COOLDOWN_MS = 2 * 60 * 1000;
+    const browserSyncInFlight = new Set();
+
+    function extractEncodedIdClient(src) {
+      if (src?.encoded_id && /^[A-Za-z0-9_-]{8,128}$/.test(String(src.encoded_id).trim())) {
+        return String(src.encoded_id).trim();
+      }
+      const rawUrl = String(src?.source_url || '').trim();
+      if (!rawUrl) return '';
+      try {
+        const u = new URL(rawUrl);
+        if (u.hostname.toLowerCase() !== 'statement.cake.vn') return '';
+        const eid = (u.searchParams.get('encoded_id') || '').trim();
+        return /^[A-Za-z0-9_-]{8,128}$/.test(eid) ? eid : '';
+      } catch {
+        return '';
+      }
+    }
+
+    async function scanSourceViaBrowser(src, { force = false, signal = null } = {}) {
+      if (ROLE === 'viewer' || !src || !src.id) {
+        throw new Error('Chỉ chủ quỹ hoặc Admin mới được quét bằng trình duyệt.');
+      }
+      const sid = Number(src.id);
+      const encodedId = extractEncodedIdClient(src);
+      if (!encodedId) {
+        throw new Error('Quỹ thiếu encoded_id hợp lệ để quét từ trình duyệt.');
+      }
+      if (browserSyncInFlight.has(sid)) {
+        return null;
+      }
+      const cdKey = 'cake_browser_sync_' + sid;
+      if (!force) {
+        try {
+          const lastAt = Number(sessionStorage.getItem(cdKey) || 0);
+          if (lastAt && Date.now() - lastAt < BROWSER_SYNC_COOLDOWN_MS) {
+            return null;
+          }
+        } catch {}
+      }
+
+      browserSyncInFlight.add(sid);
+      try {
+        const gwUrl =
+          'https://gw.cake.vn/public/user-group-account/statement?encoded_id=' +
+          encodeURIComponent(encodedId) +
+          '&next_page=' +
+          encodeURIComponent(BROWSER_SYNC_CURSOR_OFFSET_0);
+
+        const gwRes = await fetch(gwUrl, {
+          method: 'GET',
+          headers: { Accept: 'application/json' },
+          credentials: 'omit',
+          signal: signal || AbortSignal.timeout(15000),
+        });
+        if (!gwRes.ok) {
+          throw new Error('Trình duyệt gọi gw.cake.vn thất bại (HTTP ' + gwRes.status + ').');
+        }
+        const json = await gwRes.json();
+        const data = json?.data ?? json;
+        if (!data || !Array.isArray(data.transactions)) {
+          throw new Error('Dữ liệu từ gw.cake.vn không đúng cấu trúc.');
+        }
+
+        try { sessionStorage.setItem(cdKey, String(Date.now())); } catch {}
+
+        const syncRes = await api('/api/sources/' + sid + '/sync-browser', {
+          method: 'POST',
+          timeoutMs: 30000,
+          signal: signal || undefined,
+          body: JSON.stringify({
+            group_info: data.group_info || null,
+            transactions: data.transactions.slice(0, 100),
+            next_page: data.next_page || null,
+          }),
+        });
+        return syncRes;
+      } finally {
+        browserSyncInFlight.delete(sid);
+      }
+    }
+
+    function maybeAutoBrowserScan(src) {
+      if (ROLE === 'viewer' || !src) return;
+      const isFailing = Boolean(src.last_error) || Number(src.consecutive_errors || 0) > 0;
+      if (!isFailing) return;
+      const label = src.alias_name || ('Quỹ #' + src.id);
+      scanSourceViaBrowser(src, { force: false })
+        .then(async (res) => {
+          if (!res) return;
+          const cnt = Number(res.insertedCount || 0);
+          toast('Đã tự quét quỹ "' + label + '" bằng trình duyệt' + (cnt > 0 ? ' (+' + cnt + ' GD mới).' : ' (không có GD mới).'));
+          await Promise.all([loadSources(), loadDashboard()]);
+        })
+        .catch(() => {
+          // im lặng ở chế độ tự động nền; user vẫn có thể bấm nút "Quét bằng trình duyệt"
+        });
+    }
+
+    window.scanOneViaBrowser = (id) => {
+      const src = state.sources.find((s) => Number(s.id) === Number(id));
+      if (!src) return;
+      const label = src.alias_name || ('Quỹ #' + id);
+      enqueueJob({
+        title: 'Quét trình duyệt: ' + label,
+        sourceId: Number(id),
+        total: 1,
+        detail: 'Đang lấy sao kê từ gw.cake.vn bằng trình duyệt...',
+        runner: async (job) => {
+          const res = await scanSourceViaBrowser(src, { force: true, signal: job.controller.signal });
+          job.done = 1;
+          job.okCount = 1;
+          const cnt = Number(res?.insertedCount || 0);
+          job.items.push({ label: label, status: cnt > 0 ? 'ok' : 'skip', detail: cnt > 0 ? ('[Browser] +' + cnt + ' giao dịch mới') : '[Browser] Không có giao dịch mới' });
+          job.detail = 'Đồng bộ trình duyệt: +' + cnt + ' GD mới';
+          toast('Quét trình duyệt xong "' + label + '"! Phát hiện ' + cnt + ' giao dịch mới.');
+        },
+        onFinish: async () => {
+          await Promise.all([loadSources(), loadDashboard()]);
+        },
+      });
+    };
+
     window.scanOne = (id) => {
       const src = state.sources.find((s) => Number(s.id) === Number(id));
       const label = src ? (src.alias_name || ('Quỹ #' + id)) : ('Quỹ #' + id);
@@ -2989,11 +3113,43 @@ export function renderAppHtml(initialContext = {}) {
         total: 1,
         detail: 'Đang lấy sao kê mới nhất...',
         runner: async (job) => {
-          const res = await api('/api/sources/' + id + '/scan', {
-            method: 'POST',
-            timeoutMs: 45000,
-            signal: job.controller.signal,
-          });
+          let res;
+          try {
+            res = await api('/api/sources/' + id + '/scan', {
+              method: 'POST',
+              timeoutMs: 45000,
+              signal: job.controller.signal,
+            });
+          } catch (serverErr) {
+            if (ROLE !== 'viewer' && src) {
+              job.detail = 'Server lỗi, đang tự quét bằng trình duyệt...';
+              const br = await scanSourceViaBrowser(src, { force: true, signal: job.controller.signal });
+              job.done = 1;
+              job.okCount = 1;
+              const cnt = Number(br?.insertedCount || 0);
+              job.items.push({ label: label, status: cnt > 0 ? 'ok' : 'skip', detail: '[Browser fallback] ' + (cnt > 0 ? ('+' + cnt + ' GD mới') : 'Không có GD mới') });
+              job.detail = 'Quét trình duyệt: +' + cnt + ' GD mới';
+              toast('Server lỗi → đã tự quét "' + label + '" bằng trình duyệt (+' + cnt + ' GD mới).');
+              return;
+            }
+            throw serverErr;
+          }
+
+          if (res && res.ok === false) {
+            if (ROLE !== 'viewer' && src) {
+              job.detail = 'Server bị chặn/lỗi, đang tự quét bằng trình duyệt...';
+              const br = await scanSourceViaBrowser(src, { force: true, signal: job.controller.signal });
+              job.done = 1;
+              job.okCount = 1;
+              const cnt = Number(br?.insertedCount || 0);
+              job.items.push({ label: label, status: cnt > 0 ? 'ok' : 'skip', detail: '[Browser fallback] ' + (cnt > 0 ? ('+' + cnt + ' GD mới') : 'Không có GD mới') });
+              job.detail = 'Quét trình duyệt: +' + cnt + ' GD mới';
+              toast('Server lỗi → đã tự quét "' + label + '" bằng trình duyệt (+' + cnt + ' GD mới).');
+              return;
+            }
+            throw new Error(res.error || 'Quét thất bại');
+          }
+
           job.done = 1;
           job.okCount = 1;
           const cnt = Number(res.insertedCount || 0);
@@ -3958,7 +4114,14 @@ export function renderAppHtml(initialContext = {}) {
 
     ['filter-fund', 'filter-from', 'filter-to', 'filter-type', 'filter-sort'].forEach(id => {
       document.getElementById(id).addEventListener('change', () => {
-        if (id === 'filter-fund') renderQuickFundBar();
+        if (id === 'filter-fund') {
+          renderQuickFundBar();
+          const fVal = document.getElementById('filter-fund')?.value;
+          if (fVal && fVal !== 'all') {
+            const selectedSrc = state.sources.find((s) => String(s.id) === String(fVal));
+            if (selectedSrc) maybeAutoBrowserScan(selectedSrc);
+          }
+        }
         if (id === 'filter-from' || id === 'filter-to') highlightPresetBtn('');
         updateFilterBadge();
         state.page = 1;
@@ -6205,6 +6368,7 @@ export function renderAppHtml(initialContext = {}) {
       if (act === 'source-toggle-notify') return window.toggleNotify && window.toggleNotify(Number(id), Number(btn.getAttribute('data-next') || 0));
       if (act === 'source-backfill') return window.backfillAll && window.backfillAll(Number(id));
       if (act === 'source-scan') return window.scanOne && window.scanOne(Number(id));
+      if (act === 'source-browser-scan') return window.scanOneViaBrowser && window.scanOneViaBrowser(Number(id));
       if (act === 'source-toggle') return window.toggleSource && window.toggleSource(Number(id), Number(btn.getAttribute('data-next') || 0));
       if (act === 'source-delete') return window.deleteSource && window.deleteSource(Number(id));
       if (act === 'tx-resend') return window.openResendSingle && window.openResendSingle(Number(id));

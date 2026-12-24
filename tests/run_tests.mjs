@@ -3670,6 +3670,46 @@ test('87) Biểu đồ theo dõi theo từng quỹ (by_source) & chọn nhanh qu
   assert.ok(html.includes('id="fund-chart-mode-balance"'));
 });
 
+test('88) Quét bằng trình duyệt: CSP mở gw.cake.vn, normalizeGatewayPayload chuẩn hóa/khử trùng & UI có đủ 3 chế độ', async () => {
+  const { buildHtmlCsp } = await import('../src/index.js');
+  const { normalizeGatewayPayload, CAKE_INITIAL_NEXT_PAGE } = await import('../src/cake/parser.js');
+
+  const csp = buildHtmlCsp('nonce88');
+  assert.ok(csp.includes("connect-src 'self' https://gw.cake.vn"), 'CSP connect-src phải cho phép https://gw.cake.vn');
+
+  assert.equal(
+    CAKE_INITIAL_NEXT_PAGE,
+    'eyJtYW1idSI6eyIwIjp7ImxpbWl0IjoxNSwib2Zmc2V0IjowLCJ0b3RhbF9pdGVtIjowfX19'
+  );
+
+  const normalized = await normalizeGatewayPayload('EncFundBrowser_1234', {
+    data: {
+      group_info: { owner_name: 'NGUYEN A', balance: 500000 },
+      transactions: [
+        { title: 'Nhận tiền', description: 'User 1', detail: 'CK', amount: 100000, time: '24/12/2026, 09:00' },
+        { title: 'Nhận tiền', description: 'User 1', detail: 'CK', amount: 100000, time: '24/12/2026, 09:00' },
+        { title: 'Bad time', amount: 50000, time: 'invalid' },
+        null,
+      ],
+      next_page: 'next_cursor_tok',
+    },
+  });
+  assert.equal(normalized.transactions.length, 1, 'Phải khử trùng và bỏ qua bản ghi lỗi');
+  assert.equal(normalized.skipped, 2);
+  assert.equal(normalized.groupInfo.balance, 500000);
+  assert.equal(normalized.nextCursor, 'next_cursor_tok');
+  assert.equal(normalized.hasMore, true);
+
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce88' });
+  assert.ok(html.includes('https://gw.cake.vn/public/user-group-account/statement'));
+  assert.ok(html.includes("credentials: 'omit'"));
+  assert.ok(html.includes('/sync-browser'));
+  assert.ok(html.includes('data-action="source-browser-scan"'));
+  assert.ok(html.includes('Quét bằng trình duyệt'));
+  assert.ok(html.includes('maybeAutoBrowserScan'));
+});
+
+
 
 
 
