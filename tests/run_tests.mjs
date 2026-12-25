@@ -4537,6 +4537,7 @@ test('96) Cấu hình Public URL trên web: normalizePublicUrl, POST /api/admin/
     public_key_jwk: JSON.stringify(pubJwk),
     algorithm: -7,
     sign_count: 1,
+    transports: JSON.stringify(['internal', 'hybrid']),
   });
 
   const loginOptRes = await workerMod.default.fetch(
@@ -4550,6 +4551,8 @@ test('96) Cấu hình Public URL trên web: normalizePublicUrl, POST /api/admin/
   assert.equal(loginOptRes.status, 200);
   const loginOptJson = await loginOptRes.json();
   assert.equal(loginOptJson.rpId, 'cake.digicshare.net');
+  assert.equal(loginOptJson.allowCredentials[0].id, 'cred-http-tunnel-1');
+  assert.equal('transports' in loginOptJson.allowCredentials[0], false, 'allowCredentials không nên gửi transports để tránh lọc mất Bitwarden trên Android');
 
   const clientDataBytes = new TextEncoder().encode(JSON.stringify({
     type: 'webauthn.get',

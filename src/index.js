@@ -1512,17 +1512,11 @@ export default {
       const challenge = generateChallenge(32);
       await saveWebAuthnChallenge(env.DB, { challenge, purpose: 'login', ttlSeconds: 300 });
       const { rpId } = await resolveWebAuthnContext(env, url);
-      const allowCredentials = passkeys.map((pk) => {
-        let transports;
-        try {
-          transports = pk.transports ? JSON.parse(pk.transports) : undefined;
-        } catch {}
-        return {
-          type: 'public-key',
-          id: pk.id,
-          ...(Array.isArray(transports) && transports.length ? { transports } : {}),
-        };
-      });
+      // Omit `transports` hints so Android Credential Manager / Chrome queries third-party passkey providers (e.g., Bitwarden)
+      const allowCredentials = passkeys.map((pk) => ({
+        type: 'public-key',
+        id: pk.id,
+      }));
       return json({
         challenge,
         timeout: 60000,
