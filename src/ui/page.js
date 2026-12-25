@@ -3,6 +3,18 @@ import { APP_CSS } from './styles.js';
 
 const DEFAULT_APP_NAME = 'CAKE • Quản lý quỹ chung';
 
+const assetEncoder = new TextEncoder();
+
+function fnv1aHex(str) {
+  let h = 0x811c9dc5;
+  const s = String(str || "");
+  for (let i = 0; i < s.length; i++) {
+    h ^= s.charCodeAt(i);
+    h = Math.imul(h, 0x01000193);
+  }
+  return (h >>> 0).toString(16).padStart(8, "0");
+}
+
 function escapeHtmlAttr(str) {
   return String(str ?? '')
     .replace(/&/g, '&amp;')
@@ -13,14 +25,18 @@ function escapeHtmlAttr(str) {
 }
 
 export function renderAppHtml(initialContext = {}) {
-  const cspNonce = String(initialContext?.cspNonce || '').replace(/[^A-Za-z0-9+/=_-]/g, '');
+  const { externalAssets = false, ...publicInitCtx } = initialContext || {};
+  const cspNonce = String(publicInitCtx?.cspNonce || '').replace(/[^A-Za-z0-9+/=_-]/g, '');
   const nonceAttr = cspNonce ? ` nonce="${cspNonce}"` : '';
-  const rawAppName = String(initialContext?.appName || '').trim() || DEFAULT_APP_NAME;
+  const rawAppName = String(publicInitCtx?.appName || '').trim() || DEFAULT_APP_NAME;
   const safeAppName = escapeHtmlAttr(rawAppName);
-  const safeInitialJson = JSON.stringify({ ...initialContext, appName: rawAppName })
+  const safeInitialJson = JSON.stringify({ ...publicInitCtx, appName: rawAppName })
     .replace(/</g, '\\u003c')
     .replace(/\u2028/g, '\\u2028')
     .replace(/\u2029/g, '\\u2029');
+  const cssTag = externalAssets
+    ? `<link rel="stylesheet" href="${APP_CSS_PATH}" />`
+    : `<style${nonceAttr}>${APP_CSS}</style>`;
 
   return `<!DOCTYPE html>
 <html lang="vi">
@@ -29,7 +45,7 @@ export function renderAppHtml(initialContext = {}) {
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
   <meta name="referrer" content="no-referrer" />
   <title>${safeAppName}</title>
-  <style${nonceAttr}>${APP_CSS}</style>
+  ${cssTag}
   <script${nonceAttr} src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" integrity="sha384-NrKB+u6Ts6AtkIhwPixiKTzgSKNblyhlk0Sohlgar9UHUBzai/sgnNNWWd291xqt" crossorigin="anonymous" defer></script>
   <style${nonceAttr}>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
@@ -1733,8 +1749,14 @@ export function renderAppHtml(initialContext = {}) {
     </div>
   </div>
 
-  <script${nonceAttr}>
-    const INITIAL_CONTEXT = ${safeInitialJson};
+  ${externalAssets
+    ? `<script${nonceAttr}>window.__CAKE_INIT__=${safeInitialJson};</script>\n  <script${nonceAttr} src="${APP_JS_PATH}" defer></script>`
+    : `<script${nonceAttr}>\n    window.__CAKE_INIT__ = ${safeInitialJson};\n${APP_CLIENT_JS}\n  </script>`}
+</body>
+</html>`;
+}
+
+export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ || {};
     const urlParams = new URLSearchParams(window.location.search);
     const urlHasToken = urlParams.has('token');
     let TOKEN = INITIAL_CONTEXT.token || sessionStorage.getItem('cake_token') || '';
@@ -1769,6 +1791,10 @@ export function renderAppHtml(initialContext = {}) {
       jobWorkerActive: false,
       jobDrawerOpen: false,
       tabLoaded: {},
+      settingsSubtabLoaded: {},
+      activeSettingsSubtab: 'general',
+      dashboardAbortCtrl: null,
+      logsAbortCtrl: null,
       analytics: null,
       fundChartMode: 'flow',
       fundChart: null,
@@ -1823,9 +1849,16 @@ export function renderAppHtml(initialContext = {}) {
       setTimeout(() => el.remove(), 3500);
     }
 
+    let _pendingFetchSignal = null;
+    function withFetchSignal(signal, fn) {
+      const prev = _pendingFetchSignal;
+      _pendingFetchSignal = signal || null;
+      try { return fn(); } finally { _pendingFetchSignal = prev; }
+    }
+
     async function api(path, opts = {}) {
       const timeoutMs = Number(opts.timeoutMs || 25000);
-      const externalSignal = opts.signal || null;
+      const externalSignal = opts.signal || _pendingFetchSignal || null;
       const controller = new AbortController();
       let timedOut = false;
 
@@ -2168,7 +2201,7 @@ export function renderAppHtml(initialContext = {}) {
                   items: Array.isArray(nextJob.items) ? nextJob.items.slice(0, 200) : [],
                 }),
               }).then(() => {
-                if (ROLE === 'admin') loadAdminLogs().catch(() => {});
+                if (ROLE === 'admin' && !document.getElementById('tab-admin-logs')?.classList.contains('hidden')) loadAdminLogs().catch(() => {});
               }).catch(() => {});
             }
             if (typeof nextJob.onFinish === 'function') {
@@ -2245,6 +2278,14 @@ export function renderAppHtml(initialContext = {}) {
           try { j.aborted = true; j.controller?.abort(); } catch {}
         });
       }
+      if (state.dashboardAbortCtrl) {
+        try { state.dashboardAbortCtrl.abort(); } catch {}
+        state.dashboardAbortCtrl = null;
+      }
+      if (state.logsAbortCtrl) {
+        try { state.logsAbortCtrl.abort(); } catch {}
+        state.logsAbortCtrl = null;
+      }
       state.jobs = [];
       state.jobWorkerActive = false;
       state.transactions = [];
@@ -2262,6 +2303,8 @@ export function renderAppHtml(initialContext = {}) {
       state.txTotal = 0;
       state.txLoadingMore = false;
       state.tabLoaded = {};
+      state.settingsSubtabLoaded = {};
+      state.activeSettingsSubtab = 'general';
       ['cashflowChart', 'partnersChart', 'fundChart'].forEach((k) => {
         try { if (state[k]) state[k].destroy(); } catch {}
         state[k] = null;
@@ -2431,22 +2474,13 @@ export function renderAppHtml(initialContext = {}) {
         document.getElementById('btn-revoke-share').classList.add('hidden');
       }
       resetIdleTimer();
-      const tasks = [loadSources(), loadDashboard()];
-      if (ROLE !== 'viewer' && TOKEN) {
-        tasks.push(
-          api('/api/me/account').then((acct) => {
-            if (acct && Number.isFinite(Number(acct.session_idle_timeout_minutes))) {
-              state.sessionIdleTimeoutMinutes = Math.max(0, Math.round(Number(acct.session_idle_timeout_minutes)));
-              resetIdleTimer();
-            }
-          }).catch(() => {})
-        );
-      }
-      Promise.all(tasks).catch(() => {});
+      Promise.all([loadSources(), loadDashboard()]).catch(() => {});
     }
 
     let idleTimer = null;
+    let lastIdleActivityResetAt = 0;
     function resetIdleTimer() {
+      lastIdleActivityResetAt = Date.now();
       if (idleTimer) {
         clearTimeout(idleTimer);
         idleTimer = null;
@@ -2458,8 +2492,16 @@ export function renderAppHtml(initialContext = {}) {
         logout('Phiên đã tự hết hạn sau ' + mins + ' phút không hoạt động.');
       }, mins * 60 * 1000);
     }
-    ['click', 'keydown', 'mousemove', 'scroll', 'touchstart'].forEach(ev => {
+    function resetIdleTimerThrottled() {
+      const now = Date.now();
+      if (now - lastIdleActivityResetAt < 5000) return;
+      resetIdleTimer();
+    }
+    ['click', 'keydown'].forEach(ev => {
       document.addEventListener(ev, resetIdleTimer, { passive: true });
+    });
+    ['mousemove', 'scroll', 'touchstart'].forEach(ev => {
+      document.addEventListener(ev, resetIdleTimerThrottled, { passive: true });
     });
 
     function logout(errMsg) {
@@ -2737,11 +2779,14 @@ export function renderAppHtml(initialContext = {}) {
     }
 
     async function loadSources() {
-      const [res, quotaRes] = await Promise.all([
-        api('/api/sources'),
-        ROLE !== 'viewer' ? api('/api/quota').catch(() => null) : Promise.resolve(null),
-      ]);
-      if (quotaRes) applyQuotaToUi(quotaRes);
+      const res = await api('/api/sources');
+      if (ROLE !== 'viewer') {
+        if (res.quota) {
+          applyQuotaToUi(res.quota);
+        } else {
+          api('/api/quota').then((q) => { if (q) applyQuotaToUi(q); }).catch(() => {});
+        }
+      }
       state.sources = res.items || [];
       if (res.max_consecutive_scan_errors) state.maxConsecutiveScanErrors = Number(res.max_consecutive_scan_errors);
       document.getElementById('settings-fund-count').textContent = state.sources.length;
@@ -2907,27 +2952,41 @@ export function renderAppHtml(initialContext = {}) {
       }).join('');
     }
 
-    async function loadDashboard() {
+    async function loadDashboard({ includeAnalytics = true } = {}) {
       const p = getFilterParams();
       const qs = p.toString();
-      const analyticsPromise = api('/api/analytics?' + qs).then((analytics) => {
-        state.analytics = analytics;
-        const s = analytics.summary;
-        document.getElementById('kpi-balance').textContent = fmtVND(s.current_balance);
-        document.getElementById('kpi-income').textContent = '+' + fmtVND(s.total_income);
-        document.getElementById('kpi-income-count').textContent = s.income_count + ' giao dịch thu';
-        document.getElementById('kpi-expense').textContent = '-' + fmtVND(s.total_expense);
-        document.getElementById('kpi-expense-count').textContent = s.expense_count + ' giao dịch chi';
-        document.getElementById('kpi-net-flow').textContent = (s.net_flow >= 0 ? '+' : '') + fmtVND(s.net_flow);
-        document.getElementById('kpi-tx-count').textContent = 'Tổng ' + s.tx_count + ' giao dịch';
-        renderCharts();
-        return analytics;
-      });
-      const txPromise = api('/api/transactions?' + qs + '&page=' + state.page + '&limit=' + state.pageSize).then((txData) => {
+      if (state.dashboardAbortCtrl) {
+        try { state.dashboardAbortCtrl.abort(); } catch {}
+      }
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      state.dashboardAbortCtrl = ctrl;
+      const analyticsPromise = includeAnalytics
+        ? withFetchSignal(ctrl ? ctrl.signal : null, () => api('/api/analytics?' + qs).then((analytics) => {
+            state.analytics = analytics;
+            const s = analytics.summary;
+            document.getElementById('kpi-balance').textContent = fmtVND(s.current_balance);
+            document.getElementById('kpi-income').textContent = '+' + fmtVND(s.total_income);
+            document.getElementById('kpi-income-count').textContent = s.income_count + ' giao dịch thu';
+            document.getElementById('kpi-expense').textContent = '-' + fmtVND(s.total_expense);
+            document.getElementById('kpi-expense-count').textContent = s.expense_count + ' giao dịch chi';
+            document.getElementById('kpi-net-flow').textContent = (s.net_flow >= 0 ? '+' : '') + fmtVND(s.net_flow);
+            document.getElementById('kpi-tx-count').textContent = 'Tổng ' + s.tx_count + ' giao dịch';
+            renderCharts();
+            return analytics;
+          }))
+        : Promise.resolve(null);
+      const txPromise = api('/api/transactions?' + qs + '&page=' + state.page + '&limit=' + state.pageSize, ctrl ? { signal: ctrl.signal } : {}).then((txData) => {
         renderTable(txData);
         return txData;
       });
-      await Promise.all([analyticsPromise, txPromise]);
+      try {
+        await Promise.all([analyticsPromise, txPromise]);
+      } catch (err) {
+        if (err && err.name === 'AbortError') return;
+        throw err;
+      } finally {
+        if (state.dashboardAbortCtrl === ctrl) state.dashboardAbortCtrl = null;
+      }
     }
 
     function renderCharts() {
@@ -4006,8 +4065,12 @@ export function renderAppHtml(initialContext = {}) {
       modal.classList.remove('hidden');
       const form = document.getElementById('my-password-form');
       if (form) form.reset();
-      try {
-        const acct = await api('/api/me/account');
+      const [acctRes] = await Promise.all([
+        api('/api/me/account').then((acct) => ({ ok: true, acct })).catch((err) => ({ ok: false, err })),
+        loadMySessions(),
+      ]);
+      if (acctRes.ok) {
+        const acct = acctRes.acct;
         if (Number.isFinite(Number(acct.session_idle_timeout_minutes))) {
           state.sessionIdleTimeoutMinutes = Math.max(0, Math.round(Number(acct.session_idle_timeout_minutes)));
           resetIdleTimer();
@@ -4036,10 +4099,9 @@ export function renderAppHtml(initialContext = {}) {
             hintEl.textContent = 'Bạn chưa đặt mật khẩu web. Có thể tạo mật khẩu riêng (6–128 ký tự) để đăng nhập nhanh lần sau.';
           }
         }
-      } catch (err) {
-        toast('Không tải được thông tin tài khoản: ' + err.message, true);
+      } else {
+        toast('Không tải được thông tin tài khoản: ' + acctRes.err.message, true);
       }
-      await loadMySessions();
     }
 
     function closeMyAccountModal() {
@@ -4784,22 +4846,7 @@ export function renderAppHtml(initialContext = {}) {
               loadAdminSessions().catch(() => { state.tabLoaded.adminSessions = false; });
             }
           } else if (target === 'admin-settings') {
-            if (!state.tabLoaded.adminSettings) {
-              state.tabLoaded.adminSettings = true;
-              loadAdminSettings().catch(() => { state.tabLoaded.adminSettings = false; });
-            }
-            if (!state.tabLoaded.adminPasskeys) {
-              state.tabLoaded.adminPasskeys = true;
-              loadAdminPasskeys().catch(() => { state.tabLoaded.adminPasskeys = false; });
-            }
-            if (!state.tabLoaded.adminSessionPolicy) {
-              state.tabLoaded.adminSessionPolicy = true;
-              loadSessionPolicy().catch(() => { state.tabLoaded.adminSessionPolicy = false; });
-            }
-            if (!state.tabLoaded.adminR2Backup) {
-              state.tabLoaded.adminR2Backup = true;
-              loadR2BackupConfig().catch(() => { state.tabLoaded.adminR2Backup = false; });
-            }
+            ensureSettingsSubtabLoaded(state.activeSettingsSubtab || 'general');
           } else if (target === 'admin-logs') {
             loadAdminLogs().catch(() => {});
           }
@@ -4814,8 +4861,42 @@ export function renderAppHtml(initialContext = {}) {
       });
     });
 
-    function switchSettingsSubtab(name) {
+    function ensureSettingsSubtabLoaded(name) {
+      if (ROLE !== 'admin' || !TOKEN) return;
       const target = name || 'general';
+      if (!state.settingsSubtabLoaded) state.settingsSubtabLoaded = {};
+      if (target === 'general') {
+        if (!state.tabLoaded.adminSettings) {
+          state.tabLoaded.adminSettings = true;
+          loadAdminSettings().catch(() => { state.tabLoaded.adminSettings = false; });
+        }
+        state.settingsSubtabLoaded.general = true;
+      } else if (target === 'security') {
+        if (!state.settingsSubtabLoaded.security) {
+          state.settingsSubtabLoaded.security = true;
+          if (!state.tabLoaded.adminPasskeys) {
+            state.tabLoaded.adminPasskeys = true;
+            loadAdminPasskeys().catch(() => { state.tabLoaded.adminPasskeys = false; state.settingsSubtabLoaded.security = false; });
+          }
+          if (!state.tabLoaded.adminSessionPolicy) {
+            state.tabLoaded.adminSessionPolicy = true;
+            loadSessionPolicy().catch(() => { state.tabLoaded.adminSessionPolicy = false; state.settingsSubtabLoaded.security = false; });
+          }
+        }
+      } else if (target === 'backup') {
+        if (!state.settingsSubtabLoaded.backup) {
+          state.settingsSubtabLoaded.backup = true;
+          if (!state.tabLoaded.adminR2Backup) {
+            state.tabLoaded.adminR2Backup = true;
+            loadR2BackupConfig().catch(() => { state.tabLoaded.adminR2Backup = false; state.settingsSubtabLoaded.backup = false; });
+          }
+        }
+      }
+    }
+
+    function switchSettingsSubtab(name, lazyLoad = true) {
+      const target = name || 'general';
+      state.activeSettingsSubtab = target;
       document.querySelectorAll('[data-settings-group]').forEach((el) => {
         el.classList.toggle('hidden', el.getAttribute('data-settings-group') !== target);
       });
@@ -4830,13 +4911,14 @@ export function renderAppHtml(initialContext = {}) {
         b.classList.toggle('border-slate-200', !active);
         b.classList.toggle('hover:bg-slate-50', !active);
       });
+      if (lazyLoad) ensureSettingsSubtabLoaded(target);
     }
     document.querySelectorAll('.settings-subtab-btn').forEach((btn) => {
       btn.addEventListener('click', () => {
-        switchSettingsSubtab(btn.getAttribute('data-settings-tab') || 'general');
+        switchSettingsSubtab(btn.getAttribute('data-settings-tab') || 'general', true);
       });
     });
-    switchSettingsSubtab('general');
+    switchSettingsSubtab('general', false);
 
     document.getElementById('fund-form').addEventListener('submit', async (e) => {
       e.preventDefault();
@@ -4990,21 +5072,21 @@ export function renderAppHtml(initialContext = {}) {
         if (id === 'filter-from' || id === 'filter-to') highlightPresetBtn('');
         updateFilterBadge();
         state.page = 1;
-        loadDashboard();
+        loadDashboard({ includeAnalytics: id !== 'filter-sort' });
       });
     });
     let filterInputTimer = null;
     const FILTER_SEARCH_DEBOUNCE_MS = 700;
-    function scheduleFilterSearch(immediate = false) {
+    function scheduleFilterSearch(immediate = false, includeAnalytics = true) {
       clearTimeout(filterInputTimer);
       filterInputTimer = null;
       if (immediate) {
-        loadDashboard();
+        loadDashboard({ includeAnalytics });
         return;
       }
       filterInputTimer = setTimeout(() => {
         filterInputTimer = null;
-        loadDashboard();
+        loadDashboard({ includeAnalytics });
       }, FILTER_SEARCH_DEBOUNCE_MS);
     }
     ['filter-search', 'filter-min-amount', 'filter-max-amount'].forEach(id => {
@@ -5105,7 +5187,7 @@ export function renderAppHtml(initialContext = {}) {
       updateTableHeaderIndicators();
       updateFilterBadge();
       state.page = 1;
-      loadDashboard();
+      loadDashboard({ includeAnalytics: false });
     }
 
     document.getElementById('th-sort-time')?.addEventListener('click', () => {
@@ -5178,7 +5260,7 @@ export function renderAppHtml(initialContext = {}) {
           if (e && e.isComposing) return;
           scheduleFilterSearch(false);
         } else {
-          scheduleFilterSearch(true);
+          scheduleFilterSearch(true, mainId !== 'filter-sort');
         }
       });
       if (ev === 'input') {
@@ -5234,12 +5316,12 @@ export function renderAppHtml(initialContext = {}) {
           state.pageSize = v;
           try { localStorage.setItem('cake_tx_page_size', String(v)); } catch {}
           state.page = 1;
-          loadDashboard();
+          loadDashboard({ includeAnalytics: false });
         }
       });
     }
-    document.getElementById('btn-prev-page').addEventListener('click', () => { if (state.page > 1) { state.page--; loadDashboard(); } });
-    document.getElementById('btn-next-page').addEventListener('click', () => { if (state.page < state.totalPages) { state.page++; loadDashboard(); } });
+    document.getElementById('btn-prev-page').addEventListener('click', () => { if (state.page > 1) { state.page--; loadDashboard({ includeAnalytics: false }); } });
+    document.getElementById('btn-next-page').addEventListener('click', () => { if (state.page < state.totalPages) { state.page++; loadDashboard({ includeAnalytics: false }); } });
     const btnLoadMoreTx = document.getElementById('btn-load-more-tx');
     if (btnLoadMoreTx) {
       btnLoadMoreTx.addEventListener('click', () => { loadMoreTransactions(); });
@@ -5781,26 +5863,23 @@ export function renderAppHtml(initialContext = {}) {
         }
       };
 
-      const sendSingleWithAutoRetry = async (txId, signal) => {
-        let lastRes = null;
+      const sendBatchWithAutoRetry = async (batchIds, signal) => {
         let lastErr = null;
         for (let attempt = 0; attempt < 2; attempt++) {
           if (signal?.aborted) throw new DOMException('Aborted', 'AbortError');
           try {
             const res = await api('/api/transactions/resend', {
               method: 'POST',
-              timeoutMs: 25000,
+              timeoutMs: 30000,
               signal,
               body: JSON.stringify({
-                tx_ids: [txId],
+                tx_ids: batchIds,
                 channel,
                 target,
                 target_chat_id: customChatId,
               }),
             });
-            lastRes = res;
-            if (res.sent_count > 0 || res.skipped_count > 0) return { ok: true, res, retried: attempt > 0 };
-            lastErr = Array.isArray(res.errors) && res.errors.length ? res.errors[0] : 'Thất bại';
+            return { ok: true, res, retried: attempt > 0 };
           } catch (err) {
             if (signal?.aborted || err?.name === 'AbortError') throw err;
             lastErr = err?.message || 'Lỗi mạng';
@@ -5809,7 +5888,7 @@ export function renderAppHtml(initialContext = {}) {
             await new Promise((r) => setTimeout(r, 850));
           }
         }
-        return { ok: false, res: lastRes, errMsg: lastErr || 'Thất bại' };
+        return { ok: false, res: null, errMsg: lastErr || 'Thất bại' };
       };
 
       const firstTxObj = state.transactions.find((x) => Number(x.id) === Number(ids[0]));
@@ -5842,44 +5921,101 @@ export function renderAppHtml(initialContext = {}) {
           renderJobDock();
           if (!sendIds.length) return;
 
-          const CONCURRENCY = Math.min(3, sendIds.length);
+          const RESEND_BATCH_SIZE = 8;
+          const batches = [];
+          for (let i = 0; i < sendIds.length; i += RESEND_BATCH_SIZE) {
+            batches.push(sendIds.slice(i, i + RESEND_BATCH_SIZE));
+          }
+          const CONCURRENCY = Math.min(2, batches.length);
           let cursor = 0;
           await Promise.all(Array.from({ length: CONCURRENCY }, async () => {
-            while (cursor < sendIds.length && !job.aborted) {
-              const txId = sendIds[cursor++];
-              job.pendingIds = job.pendingIds.filter((x) => x !== txId);
+            while (cursor < batches.length && !job.aborted) {
+              const batchIds = batches[cursor++];
+              const batchSet = new Set(batchIds.map((x) => Number(x)));
+              job.pendingIds = job.pendingIds.filter((x) => !batchSet.has(Number(x)));
               try {
-                const outcome = await sendSingleWithAutoRetry(txId, job.controller.signal);
-                job.done++;
-                if (outcome.ok) {
+                const outcome = await sendBatchWithAutoRetry(batchIds, job.controller.signal);
+                if (outcome.ok && outcome.res) {
                   const res = outcome.res;
-                  if (res.sent_count > 0) {
-                    job.okCount++;
+                  const resultList = Array.isArray(res.results) ? res.results : null;
+                  if (resultList && resultList.length) {
+                    const resultMap = new Map();
+                    for (const item of resultList) {
+                      resultMap.set(Number(item.id), item);
+                    }
                     teleSentCount += Number(res.telegram_sent_count || 0);
                     whSentCount += Number(res.webhook_sent_count || 0);
-                    const sentVia = [];
-                    if (res.telegram_sent_count > 0) sentVia.push('Tele');
-                    if (res.webhook_sent_count > 0) sentVia.push('Webhook');
-                    const tag = (sentVia.length ? sentVia.join(' + ') : channelLabel) + (outcome.retried ? ' (thử lại OK)' : '');
-                    appendLogRow(txId, 'ok', tag); pushResendItem(txId, 'ok', tag);
-                  } else if (res.skipped_count > 0) {
-                    job.skipCount++;
-                    appendLogRow(txId, 'skip', 'Bỏ qua (chưa cấu hình kênh)'); pushResendItem(txId, 'skip', 'Bỏ qua (chưa cấu hình kênh)');
+                    for (const txId of batchIds) {
+                      job.done++;
+                      const it = resultMap.get(Number(txId));
+                      if (it && it.status === 'ok') {
+                        job.okCount++;
+                        const sentVia = [];
+                        if (it.telegram_sent) sentVia.push('Tele');
+                        if (it.webhook_sent) sentVia.push('Webhook');
+                        const tag = (sentVia.length ? sentVia.join(' + ') : channelLabel) + (outcome.retried ? ' (thử lại OK)' : '');
+                        appendLogRow(txId, 'ok', tag);
+                        pushResendItem(txId, 'ok', tag);
+                      } else if (it && it.status === 'skip') {
+                        job.skipCount++;
+                        const skipMsg = it.error || 'Bỏ qua (chưa cấu hình kênh)';
+                        appendLogRow(txId, 'skip', skipMsg);
+                        pushResendItem(txId, 'skip', skipMsg);
+                      } else {
+                        job.failCount++;
+                        job.failedIds.push(txId);
+                        const errRaw = it?.error || (Array.isArray(res.errors) && res.errors[0]) || 'Thất bại';
+                        const cleanErr = String(errRaw).replace(/^#\d+:\s*/, '');
+                        appendLogRow(txId, 'err', cleanErr);
+                        pushResendItem(txId, 'err', cleanErr);
+                      }
+                    }
+                  } else {
+                    teleSentCount += Number(res.telegram_sent_count || 0);
+                    whSentCount += Number(res.webhook_sent_count || 0);
+                    let remOk = Number(res.sent_count || 0);
+                    let remSkip = Number(res.skipped_count || 0);
+                    const fallbackErr = String((Array.isArray(res.errors) && res.errors[0]) || 'Thất bại').replace(/^#\d+:\s*/, '');
+                    for (const txId of batchIds) {
+                      job.done++;
+                      if (remOk > 0) {
+                        remOk--;
+                        job.okCount++;
+                        const tag = channelLabel + (outcome.retried ? ' (thử lại OK)' : '');
+                        appendLogRow(txId, 'ok', tag);
+                        pushResendItem(txId, 'ok', tag);
+                      } else if (remSkip > 0) {
+                        remSkip--;
+                        job.skipCount++;
+                        appendLogRow(txId, 'skip', 'Bỏ qua (chưa cấu hình kênh)');
+                        pushResendItem(txId, 'skip', 'Bỏ qua (chưa cấu hình kênh)');
+                      } else {
+                        job.failCount++;
+                        job.failedIds.push(txId);
+                        appendLogRow(txId, 'err', fallbackErr);
+                        pushResendItem(txId, 'err', fallbackErr);
+                      }
+                    }
                   }
                 } else {
-                  job.failCount++;
-                  job.failedIds.push(txId);
-                  const cleanErr = String(outcome.errMsg).replace(/^#\d+:\s*/, ''); appendLogRow(txId, 'err', cleanErr); pushResendItem(txId, 'err', cleanErr);
+                  const cleanErr = String(outcome.errMsg || 'Thất bại').replace(/^#\d+:\s*/, '');
+                  for (const txId of batchIds) {
+                    job.done++;
+                    job.failCount++;
+                    job.failedIds.push(txId);
+                    appendLogRow(txId, 'err', cleanErr);
+                    pushResendItem(txId, 'err', cleanErr);
+                  }
                 }
               } catch (err) {
-                job.done++;
-                if (job.aborted || err?.name === 'AbortError') {
+                const isAbort = job.aborted || err?.name === 'AbortError';
+                const errMsg = isAbort ? 'Đã dừng' : (err?.message || 'Lỗi mạng');
+                for (const txId of batchIds) {
+                  job.done++;
+                  if (!isAbort) job.failCount++;
                   job.failedIds.push(txId);
-                  appendLogRow(txId, 'err', 'Đã dừng'); pushResendItem(txId, 'err', 'Đã dừng');
-                } else {
-                  job.failCount++;
-                  job.failedIds.push(txId);
-                  const netErr = err?.message || 'Lỗi mạng'; appendLogRow(txId, 'err', netErr); pushResendItem(txId, 'err', netErr);
+                  appendLogRow(txId, 'err', errMsg);
+                  pushResendItem(txId, 'err', errMsg);
                 }
               }
               job.detail = 'Thành công ' + job.okCount + (job.skipCount ? ' • Bỏ qua ' + job.skipCount : '') + ' • Lỗi ' + job.failCount;
@@ -6461,7 +6597,7 @@ export function renderAppHtml(initialContext = {}) {
     let logsSearchTimer = null;
     document.getElementById('logs-filter-q')?.addEventListener('input', () => {
       clearTimeout(logsSearchTimer);
-      logsSearchTimer = setTimeout(() => loadAdminLogs(), 280);
+      logsSearchTimer = setTimeout(() => loadAdminLogs(), 500);
     });
 
     async function loadAdminLogs() {
@@ -6475,6 +6611,11 @@ export function renderAppHtml(initialContext = {}) {
       const itemStatusSelect = document.getElementById('logs-filter-item-status');
       const qInput = document.getElementById('logs-filter-q');
       if (!tbody) return;
+      if (state.logsAbortCtrl) {
+        try { state.logsAbortCtrl.abort(); } catch {}
+      }
+      const ctrl = typeof AbortController === 'function' ? new AbortController() : null;
+      state.logsAbortCtrl = ctrl;
       if (srcSelect && Array.isArray(state.sources)) {
         const curVal = srcSelect.value || 'all';
         srcSelect.innerHTML = '<option value="all">Tất cả quỹ</option>' + state.sources.map(s =>
@@ -6492,7 +6633,7 @@ export function renderAppHtml(initialContext = {}) {
       q.set('sort', state.logsSort || 'newest');
       q.set('limit', '80');
       try {
-        const res = await api('/api/admin/logs?' + q.toString());
+        const res = await api('/api/admin/logs?' + q.toString(), ctrl ? { signal: ctrl.signal } : {});
         const stats = res.stats || {};
         if (summaryEl) {
           const errBreakdown = [];
@@ -6583,8 +6724,11 @@ export function renderAppHtml(initialContext = {}) {
         tbody.innerHTML = desktopRows.join('');
         if (mobileList) mobileList.innerHTML = mobileCards.join('');
       } catch (err) {
+        if (err && err.name === 'AbortError') return;
         tbody.innerHTML = '<tr><td colspan="7" class="px-3 py-4 text-center text-rose-500">' + esc(err.message) + '</td></tr>';
         if (mobileList) mobileList.innerHTML = '<div class="py-4 text-center text-xs text-rose-500">' + esc(err.message) + '</div>';
+      } finally {
+        if (state.logsAbortCtrl === ctrl) state.logsAbortCtrl = null;
       }
     }
 
@@ -7093,7 +7237,9 @@ export function renderAppHtml(initialContext = {}) {
         document.getElementById('setting-log-level').value = res.log_level || 'all';
         const levelTextMap = { all: 'Tất cả', changes_and_errors: 'Có GD mới + Lỗi', error: 'Chỉ Lỗi', off: 'Tắt lưu log' };
         toast('Đã lưu: ' + res.max_consecutive_scan_errors + ' lỗi • Log: ' + (levelTextMap[res.log_level] || res.log_level) + ' • Giữ ' + res.log_retention_days + ' ngày' + (res.pruned ? ' (đã dọn ' + res.pruned + ' log cũ)' : ''));
-        loadAdminLogs().catch(() => {});
+        if (!document.getElementById('tab-admin-logs')?.classList.contains('hidden')) {
+          loadAdminLogs().catch(() => {});
+        }
       } catch (err) { toast(err.message, true); }
     });
 
@@ -7276,8 +7422,61 @@ export function renderAppHtml(initialContext = {}) {
       if (act === 'tx-select') return window.toggleTxSelect && window.toggleTxSelect(Number(el.getAttribute('data-id') || el.value || 0), Boolean(el.checked));
       if (act === 'quick-item-toggle') return window.toggleQuickItem && window.toggleQuickItem(Number(el.getAttribute('data-idx') || 0), Boolean(el.checked));
       if (act === 'bot-command-toggle') return window.toggleBotCommand && window.toggleBotCommand(el.getAttribute('data-cmd') || '', Boolean(el.checked));
+    });`;
+
+const APP_CSS_TAG = fnv1aHex(APP_CSS);
+const APP_JS_TAG = fnv1aHex(APP_CLIENT_JS);
+export const APP_CSS_PATH = `/assets/app.${APP_CSS_TAG}.css`;
+export const APP_JS_PATH = `/assets/app.${APP_JS_TAG}.js`;
+const APP_CSS_BYTES = assetEncoder.encode(APP_CSS);
+const APP_JS_BYTES = assetEncoder.encode(APP_CLIENT_JS);
+
+export function handleStaticAssetRequest(request) {
+  let pathname = '';
+  try {
+    pathname = new URL(request.url).pathname;
+  } catch {
+    return null;
+  }
+  let bytes = null;
+  let contentType = '';
+  let tag = '';
+  if (pathname === APP_CSS_PATH) {
+    bytes = APP_CSS_BYTES;
+    contentType = 'text/css; charset=utf-8';
+    tag = APP_CSS_TAG;
+  } else if (pathname === APP_JS_PATH) {
+    bytes = APP_JS_BYTES;
+    contentType = 'application/javascript; charset=utf-8';
+    tag = APP_JS_TAG;
+  } else {
+    return null;
+  }
+  const method = String(request.method || 'GET').toUpperCase();
+  if (method !== 'GET' && method !== 'HEAD') {
+    return new Response('Method Not Allowed', {
+      status: 405,
+      headers: {
+        Allow: 'GET, HEAD',
+        'X-Content-Type-Options': 'nosniff',
+      },
     });
-</script>
-</body>
-</html>`;
+  }
+  const etag = `"${tag}"`;
+  const headers = {
+    'Content-Type': contentType,
+    'Cache-Control': 'public, max-age=31536000, immutable',
+    ETag: etag,
+    'X-Content-Type-Options': 'nosniff',
+    'Referrer-Policy': 'no-referrer',
+  };
+  const ifNoneMatch = request.headers?.get('if-none-match') || '';
+  if (ifNoneMatch) {
+    const candidates = ifNoneMatch.split(',').map((s) => s.trim().replace(/^W\//i, ''));
+    if (candidates.includes(etag) || candidates.includes('*')) {
+      return new Response(null, { status: 304, headers });
+    }
+  }
+  return new Response(method === 'HEAD' ? null : bytes, { status: 200, headers });
 }
+

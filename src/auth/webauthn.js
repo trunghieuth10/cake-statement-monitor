@@ -6,15 +6,23 @@ const textDecoder = new TextDecoder();
 
 export function base64UrlEncode(input) {
   const bytes = input instanceof Uint8Array ? input : new Uint8Array(input);
-  let binary = '';
-  for (let i = 0; i < bytes.length; i++) {
-    binary += String.fromCharCode(bytes[i]);
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(bytes.buffer, bytes.byteOffset, bytes.byteLength).toString('base64url');
   }
-  return btoa(binary).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
+  const chunks = [];
+  for (let i = 0; i < bytes.length; i += 8192) {
+    chunks.push(String.fromCharCode.apply(null, bytes.subarray(i, i + 8192)));
+  }
+  return btoa(chunks.join('')).replace(/\+/g, '-').replace(/\//g, '_').replace(/=+$/, '');
 }
 
 export function base64UrlDecode(str) {
-  const normalized = String(str || '').replace(/-/g, '+').replace(/_/g, '/');
+  const s = String(str || '');
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(s, 'base64url');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const normalized = s.replace(/-/g, '+').replace(/_/g, '/');
   const pad = normalized.length % 4 === 0 ? '' : '='.repeat(4 - (normalized.length % 4));
   const binary = atob(normalized + pad);
   const bytes = new Uint8Array(binary.length);
@@ -31,7 +39,7 @@ export function generateChallenge(byteLength = 32) {
 }
 
 export function parseDeviceLabel(userAgent = '') {
-  const ua = String(userAgent || '');
+  const ua = String(userAgent || '').slice(0, 512);
   if (!ua) return 'Trình duyệt web';
 
   let browser = 'Trình duyệt';
@@ -53,9 +61,10 @@ export function parseDeviceLabel(userAgent = '') {
 }
 
 // Minimal CBOR decoder for WebAuthn attestationObject & COSE_Key
-export function decodeCbor(bytes, maxDepth = 16) {
+export function decodeCbor(bytes, maxDepth = 16, maxNodes = 1024) {
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let offset = 0;
+  let nodesLeft = maxNodes;
 
   function ensureAvailable(n) {
     if (!Number.isInteger(n) || n < 0 || offset + n > data.length) {
@@ -90,6 +99,7 @@ export function decodeCbor(bytes, maxDepth = 16) {
 
   function readValue(depth = 0) {
     if (depth > maxDepth) throw new Error('CBOR nesting depth exceeded');
+    if (--nodesLeft < 0) throw new Error('CBOR node count exceeded');
     if (offset >= data.length) throw new Error('Unexpected end of CBOR data');
     const initial = data[offset++];
     const major = initial >> 5;
@@ -104,14 +114,14 @@ export function decodeCbor(bytes, maxDepth = 16) {
     if (major === 2) {
       const len = readLength(ai);
       ensureAvailable(len);
-      const out = data.slice(offset, offset + len);
+      const out = data.subarray(offset, offset + len);
       offset += len;
       return out;
     }
     if (major === 3) {
       const len = readLength(ai);
       ensureAvailable(len);
-      const out = textDecoder.decode(data.slice(offset, offset + len));
+      const out = textDecoder.decode(data.subarray(offset, offset + len));
       offset += len;
       return out;
     }
@@ -212,27 +222,33 @@ function coseKeyToJwk(coseMap) {
 export function ecdsaDerToRaw(derBytes, coordLen = 32) {
   const buf = derBytes instanceof Uint8Array ? derBytes : new Uint8Array(derBytes);
   let idx = 0;
-  if (buf[idx++] !== 0x30) throw new Error('Chữ ký ECDSA DER không hợp lệ.');
+  if (buf.length < 6 || buf[idx++] !== 0x30) throw new Error('Chữ ký ECDSA DER không hợp lệ.');
   let seqLen = buf[idx++];
   if (seqLen & 0x80) {
     const lenBytes = seqLen & 0x7f;
+    if (lenBytes === 0 || lenBytes > 2 || idx + lenBytes > buf.length) {
+      throw new Error('Độ dài ECDSA DER không hợp lệ.');
+    }
     seqLen = 0;
     for (let i = 0; i < lenBytes; i++) seqLen = (seqLen << 8) | buf[idx++];
   }
 
   function readInt() {
-    if (buf[idx++] !== 0x02) throw new Error('Thiếu thành phần số nguyên trong chữ ký ECDSA DER.');
+    if (idx + 2 > buf.length || buf[idx++] !== 0x02) throw new Error('Thiếu thành phần số nguyên trong chữ ký ECDSA DER.');
     const len = buf[idx++];
-    let slice = buf.slice(idx, idx + len);
-    idx += len;
-    while (slice.length > coordLen && slice[0] === 0x00) {
-      slice = slice.slice(1);
+    if (idx + len > buf.length) throw new Error('Độ dài tọa độ ECDSA vượt giới hạn.');
+    let start = idx;
+    const end = idx + len;
+    idx = end;
+    while (end - start > coordLen && buf[start] === 0x00) {
+      start++;
     }
-    if (slice.length > coordLen) {
+    const sliceLen = end - start;
+    if (sliceLen > coordLen) {
       throw new Error('Độ dài tọa độ ECDSA không hợp lệ.');
     }
     const padded = new Uint8Array(coordLen);
-    padded.set(slice, coordLen - slice.length);
+    padded.set(buf.subarray(start, end), coordLen - sliceLen);
     return padded;
   }
 

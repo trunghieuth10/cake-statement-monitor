@@ -10,6 +10,34 @@ const INK_MUTED = [100, 116, 139];
 const INCOME_COLOR = [16, 185, 129];
 const EXPENSE_COLOR = [244, 63, 94];
 
+const IDX_BG = 0;
+const IDX_CARD = 1;
+const IDX_BORDER = 2;
+const IDX_GRID = 3;
+const IDX_INK_PRIMARY = 4;
+const IDX_INK_MUTED = 5;
+const IDX_INCOME = 6;
+const IDX_EXPENSE = 7;
+
+const PALETTE = [
+  BG_COLOR,
+  CARD_COLOR,
+  BORDER_COLOR,
+  GRID_COLOR,
+  INK_PRIMARY,
+  INK_MUTED,
+  INCOME_COLOR,
+  EXPENSE_COLOR,
+];
+const PLTE_DATA = new Uint8Array(PALETTE.length * 3);
+for (let i = 0; i < PALETTE.length; i++) {
+  PLTE_DATA[i * 3] = PALETTE[i][0];
+  PLTE_DATA[i * 3 + 1] = PALETTE[i][1];
+  PLTE_DATA[i * 3 + 2] = PALETTE[i][2];
+}
+const PNG_SIGNATURE = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
+const IEND_CHUNK = new Uint8Array([0, 0, 0, 0, 73, 69, 78, 68, 174, 66, 96, 130]);
+
 const FONT_5X7 = {
   ' ': [0, 0, 0, 0, 0, 0, 0],
   '-': [0, 0, 0, 31, 0, 0, 0],
@@ -106,19 +134,9 @@ function makeChunk(type, data) {
   return buf;
 }
 
-/**
- * Nén PNG không mất dữ liệu bằng zlib stored blocks (tương thích mọi runtime JS)
- */
-export function encodeRgbPng(width, height, rgb) {
-  const stride = width * 3 + 1;
-  const raw = new Uint8Array(stride * height);
-  for (let y = 0; y < height; y++) {
-    const rowStart = y * stride;
-    raw[rowStart] = 0; // filter type 0
-    raw.set(rgb.subarray(y * width * 3, (y + 1) * width * 3), rowStart + 1);
-  }
+const PLTE_CHUNK = makeChunk('PLTE', PLTE_DATA);
 
-  // Wrap raw scanlines in uncompressed zlib stream (RFC 1950 + RFC 1951 stored blocks)
+function wrapZlibStored(raw) {
   const MAX_BLOCK = 65535;
   const numBlocks = Math.ceil(raw.length / MAX_BLOCK) || 1;
   const zlibData = new Uint8Array(2 + raw.length + numBlocks * 5 + 4);
@@ -144,47 +162,91 @@ export function encodeRgbPng(width, height, rgb) {
 
   const adler = adler32(raw);
   new DataView(zlibData.buffer).setUint32(pos, adler, false);
+  return zlibData;
+}
 
+function assemblePng(chunks) {
+  let total = PNG_SIGNATURE.length + IEND_CHUNK.length;
+  for (const ch of chunks) total += ch.length;
+  const out = new Uint8Array(total);
+  out.set(PNG_SIGNATURE, 0);
+  let p = PNG_SIGNATURE.length;
+  for (const ch of chunks) {
+    out.set(ch, p);
+    p += ch.length;
+  }
+  out.set(IEND_CHUNK, p);
+  return out;
+}
+
+/**
+ * Nén PNG không mất dữ liệu bằng zlib stored blocks (tương thích mọi runtime JS)
+ */
+export function encodeRgbPng(width, height, rgb) {
+  const stride = width * 3 + 1;
+  const raw = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y++) {
+    const rowStart = y * stride;
+    raw[rowStart] = 0; // filter type 0
+    raw.set(rgb.subarray(y * width * 3, (y + 1) * width * 3), rowStart + 1);
+  }
+
+  const zlibData = wrapZlibStored(raw);
   const ihdr = new Uint8Array(13);
   const ihdrView = new DataView(ihdr.buffer);
   ihdrView.setUint32(0, width, false);
   ihdrView.setUint32(4, height, false);
   ihdr[8] = 8; // bit depth
   ihdr[9] = 2; // RGB
-  ihdr[10] = 0;
-  ihdr[11] = 0;
-  ihdr[12] = 0;
 
-  const sig = new Uint8Array([137, 80, 78, 71, 13, 10, 26, 10]);
-  const ihdrChunk = makeChunk('IHDR', ihdr);
-  const idatChunk = makeChunk('IDAT', zlibData);
-  const iendChunk = makeChunk('IEND', new Uint8Array(0));
-
-  const out = new Uint8Array(sig.length + ihdrChunk.length + idatChunk.length + iendChunk.length);
-  let p = 0;
-  for (const part of [sig, ihdrChunk, idatChunk, iendChunk]) {
-    out.set(part, p);
-    p += part.length;
-  }
-  return out;
+  return assemblePng([makeChunk('IHDR', ihdr), makeChunk('IDAT', zlibData)]);
 }
 
-function fillRect(rgb, width, height, x0, y0, w, h, color) {
+function pack4BitScanlines(width, height, indices) {
+  const rowBytes = Math.ceil(width / 2);
+  const stride = rowBytes + 1;
+  const raw = new Uint8Array(stride * height);
+  for (let y = 0; y < height; y++) {
+    const dst = y * stride;
+    const src = y * width;
+    raw[dst] = 0; // filter type 0
+    let dx = dst + 1;
+    let sx = src;
+    const pairEnd = src + (width & ~1);
+    while (sx < pairEnd) {
+      raw[dx++] = ((indices[sx] & 0x0f) << 4) | (indices[sx + 1] & 0x0f);
+      sx += 2;
+    }
+    if (width & 1) {
+      raw[dx] = (indices[sx] & 0x0f) << 4;
+    }
+  }
+  return raw;
+}
+
+function buildIndexedIhdrChunk(width, height) {
+  const ihdr = new Uint8Array(13);
+  const ihdrView = new DataView(ihdr.buffer);
+  ihdrView.setUint32(0, width, false);
+  ihdrView.setUint32(4, height, false);
+  ihdr[8] = 4; // 4-bit depth (up to 16 palette colors)
+  ihdr[9] = 3; // Indexed-color (PLTE)
+  return makeChunk('IHDR', ihdr);
+}
+
+function fillRectIndexed(canvas, width, height, x0, y0, w, h, colorIdx) {
   const xStart = Math.max(0, Math.floor(x0));
   const yStart = Math.max(0, Math.floor(y0));
   const xEnd = Math.min(width, Math.floor(x0 + w));
   const yEnd = Math.min(height, Math.floor(y0 + h));
+  if (xEnd <= xStart || yEnd <= yStart) return;
   for (let y = yStart; y < yEnd; y++) {
-    for (let x = xStart; x < xEnd; x++) {
-      const idx = (y * width + x) * 3;
-      rgb[idx] = color[0];
-      rgb[idx + 1] = color[1];
-      rgb[idx + 2] = color[2];
-    }
+    const rowStart = y * width;
+    canvas.fill(colorIdx, rowStart + xStart, rowStart + xEnd);
   }
 }
 
-function drawText(rgb, width, height, text, x, y, color, scale = 2) {
+function drawTextIndexed(canvas, width, height, text, x, y, colorIdx, scale = 2) {
   let cursorX = Math.floor(x);
   for (const ch of String(text || '')) {
     const glyph = FONT_5X7[ch] || FONT_5X7[ch.toUpperCase()] || FONT_5X7[' '];
@@ -192,7 +254,7 @@ function drawText(rgb, width, height, text, x, y, color, scale = 2) {
       const bits = glyph[row];
       for (let col = 0; col < 5; col++) {
         if ((bits >> (4 - col)) & 1) {
-          fillRect(rgb, width, height, cursorX + col * scale, y + row * scale, scale, scale, color);
+          fillRectIndexed(canvas, width, height, cursorX + col * scale, y + row * scale, scale, scale, colorIdx);
         }
       }
     }
@@ -256,31 +318,24 @@ function formatChartXLabel(d) {
   return raw.slice(0, 6);
 }
 
-/**
- * Vẽ biểu đồ cột Thu vs Chi theo ngày hoặc tháng dưới dạng PNG Uint8Array
- * @param {Array<{ date: string, label?: string, income: number, expense: number }>} dailySeries
- * @param {string} [title='CAKE THU CHI']
- * @returns {Uint8Array}
- */
-export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
+function renderChartCanvas(dailySeries = [], title = 'CAKE THU CHI') {
   const width = 760;
   const height = 400;
-  const rgb = new Uint8Array(width * height * 3);
+  const canvas = new Uint8Array(width * height); // pre-filled with IDX_BG (0)
 
-  fillRect(rgb, width, height, 0, 0, width, height, BG_COLOR);
-  fillRect(rgb, width, height, 16, 16, width - 32, height - 32, CARD_COLOR);
-  fillRect(rgb, width, height, 16, 16, width - 32, 2, BORDER_COLOR);
-  fillRect(rgb, width, height, 16, height - 18, width - 32, 2, BORDER_COLOR);
+  fillRectIndexed(canvas, width, height, 16, 16, width - 32, height - 32, IDX_CARD);
+  fillRectIndexed(canvas, width, height, 16, 16, width - 32, 2, IDX_BORDER);
+  fillRectIndexed(canvas, width, height, 16, height - 18, width - 32, 2, IDX_BORDER);
 
-  drawText(rgb, width, height, title.slice(0, 32), 36, 34, INK_PRIMARY, 2);
+  drawTextIndexed(canvas, width, height, String(title || '').slice(0, 32), 36, 34, IDX_INK_PRIMARY, 2);
 
   // Legend
-  fillRect(rgb, width, height, 520, 36, 14, 14, INCOME_COLOR);
-  drawText(rgb, width, height, 'THU', 542, 36, INK_PRIMARY, 2);
-  fillRect(rgb, width, height, 610, 36, 14, 14, EXPENSE_COLOR);
-  drawText(rgb, width, height, 'CHI', 632, 36, INK_PRIMARY, 2);
+  fillRectIndexed(canvas, width, height, 520, 36, 14, 14, IDX_INCOME);
+  drawTextIndexed(canvas, width, height, 'THU', 542, 36, IDX_INK_PRIMARY, 2);
+  fillRectIndexed(canvas, width, height, 610, 36, 14, 14, IDX_EXPENSE);
+  drawTextIndexed(canvas, width, height, 'CHI', 632, 36, IDX_INK_PRIMARY, 2);
 
-  const items = dailySeries.slice(-31);
+  const items = Array.isArray(dailySeries) ? dailySeries.slice(-31) : [];
   const plotX = 92;
   const plotY = 84;
   const plotW = 632;
@@ -290,22 +345,25 @@ export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
     const n = Number(v || 0);
     return Number.isFinite(n) && n > 0 ? n : 0;
   };
-  const maxVal = Math.max(
-    1000,
-    ...items.map((d) => Math.max(safePos(d.income), safePos(d.expense)))
-  );
+  let maxVal = 1000;
+  for (let i = 0; i < items.length; i++) {
+    const inc = safePos(items[i].income);
+    const exp = safePos(items[i].expense);
+    if (inc > maxVal) maxVal = inc;
+    if (exp > maxVal) maxVal = exp;
+  }
 
   // Horizontal grid lines + Y labels
   for (let i = 0; i <= 4; i++) {
     const gy = plotY + Math.round((plotH * i) / 4);
-    fillRect(rgb, width, height, plotX, gy, plotW, 1, GRID_COLOR);
+    fillRectIndexed(canvas, width, height, plotX, gy, plotW, 1, IDX_GRID);
     const labelVal = Math.round((maxVal * (4 - i)) / 4);
-    drawText(rgb, width, height, formatCompactMoney(labelVal), 28, gy - 5, INK_MUTED, 1.5);
+    drawTextIndexed(canvas, width, height, formatCompactMoney(labelVal), 28, gy - 5, IDX_INK_MUTED, 1.5);
   }
 
   if (items.length === 0) {
-    drawText(rgb, width, height, 'CHUA CO DU LIEU', 270, 200, INK_MUTED, 2);
-    return encodeRgbPng(width, height, rgb);
+    drawTextIndexed(canvas, width, height, 'CHUA CO DU LIEU', 270, 200, IDX_INK_MUTED, 2);
+    return { width, height, canvas };
   }
 
   const slotW = plotW / items.length;
@@ -313,16 +371,17 @@ export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
   const gap = slotW >= 32 ? 4 : 2;
   const labelStep = Math.max(1, Math.ceil(items.length / 10));
 
-  items.forEach((d, idx) => {
+  for (let idx = 0; idx < items.length; idx++) {
+    const d = items[idx];
     const centerX = plotX + idx * slotW + slotW / 2;
     const incH = Math.round((safePos(d.income) / maxVal) * plotH);
     const expH = Math.round((safePos(d.expense) / maxVal) * plotH);
 
     if (incH > 0) {
-      fillRect(rgb, width, height, centerX - barW - gap / 2, plotY + plotH - incH, barW, incH, INCOME_COLOR);
+      fillRectIndexed(canvas, width, height, centerX - barW - gap / 2, plotY + plotH - incH, barW, incH, IDX_INCOME);
     }
     if (expH > 0) {
-      fillRect(rgb, width, height, centerX + gap / 2, plotY + plotH - expH, barW, expH, EXPENSE_COLOR);
+      fillRectIndexed(canvas, width, height, centerX + gap / 2, plotY + plotH - expH, barW, expH, IDX_EXPENSE);
     }
 
     const isLast = idx === items.length - 1;
@@ -330,9 +389,62 @@ export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
     if ((idx % labelStep === 0 && !nearLast) || isLast) {
       const shortLabel = formatChartXLabel(d);
       const labelWidth = shortLabel.length * 9;
-      drawText(rgb, width, height, shortLabel, Math.round(centerX - labelWidth / 2), plotY + plotH + 14, INK_MUTED, 1.5);
+      drawTextIndexed(canvas, width, height, shortLabel, Math.round(centerX - labelWidth / 2), plotY + plotH + 14, IDX_INK_MUTED, 1.5);
     }
-  });
+  }
 
-  return encodeRgbPng(width, height, rgb);
+  return { width, height, canvas };
+}
+
+/**
+ * Vẽ biểu đồ cột Thu vs Chi theo ngày hoặc tháng dưới dạng PNG 4-bit Indexed Uint8Array (đồng bộ)
+ * @param {Array<{ date: string, label?: string, income: number, expense: number }>} dailySeries
+ * @param {string} [title='CAKE THU CHI']
+ * @returns {Uint8Array}
+ */
+export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
+  const { width, height, canvas } = renderChartCanvas(dailySeries, title);
+  const raw = pack4BitScanlines(width, height, canvas);
+  const zlibData = wrapZlibStored(raw);
+  return assemblePng([buildIndexedIhdrChunk(width, height), PLTE_CHUNK, makeChunk('IDAT', zlibData)]);
+}
+
+async function compressDeflate(rawBytes) {
+  const cs = new CompressionStream('deflate');
+  const writer = cs.writable.getWriter();
+  const writePromise = writer.write(rawBytes).then(() => writer.close());
+  const reader = cs.readable.getReader();
+  const chunks = [];
+  let total = 0;
+  while (true) {
+    const { done, value } = await reader.read();
+    if (done) break;
+    chunks.push(value);
+    total += value.byteLength;
+  }
+  await writePromise;
+  const out = new Uint8Array(total);
+  let off = 0;
+  for (const ch of chunks) {
+    out.set(ch, off);
+    off += ch.byteLength;
+  }
+  return out;
+}
+
+/**
+ * Phiên bản nén deflate bất đồng bộ bằng CompressionStream native (~3–6 KB, ít CPU hơn trên Workers)
+ */
+export async function renderBarChartPngFast(dailySeries = [], title = 'CAKE THU CHI') {
+  if (typeof CompressionStream === 'undefined') {
+    return renderBarChartPng(dailySeries, title);
+  }
+  try {
+    const { width, height, canvas } = renderChartCanvas(dailySeries, title);
+    const raw = pack4BitScanlines(width, height, canvas);
+    const compressed = await compressDeflate(raw);
+    return assemblePng([buildIndexedIhdrChunk(width, height), PLTE_CHUNK, makeChunk('IDAT', compressed)]);
+  } catch {
+    return renderBarChartPng(dailySeries, title);
+  }
 }

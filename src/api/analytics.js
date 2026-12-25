@@ -162,6 +162,7 @@ function buildFilterQuery(searchParams, auth, tableAlias = 't') {
 
 export function escapeCsvCell(value) {
   if (value === null || value === undefined) return '';
+  if (typeof value === 'number') return Number.isFinite(value) ? String(value) : '';
   let str = String(value);
   // Chống CSV Formula Injection (giữ nguyên số âm hợp lệ như -52000)
   if (/^[=+\-@\t\r]/.test(str) && !/^-\d+(\.\d+)?$/.test(str)) {
@@ -240,7 +241,8 @@ export async function handleGetTransactions(request, env, auth) {
     const rawPage = Number.parseInt(searchParams.get('page') || '1', 10);
     let maxLimit = DEFAULT_MAX_LIMIT;
     try {
-      const useHotCache = env.DB?.constructor?.name === 'D1Database' || env.DB?.constructor?.name === 'SqliteD1Shim' || Boolean(env.DB?.__enableHotCache);
+      const dbCtor = env.DB?.constructor?.name;
+      const useHotCache = dbCtor === 'D1Database' || dbCtor === 'D1DatabaseSession' || dbCtor === 'SqliteD1Shim' || Boolean(env.DB?.__enableHotCache);
       const optVal = useHotCache
         ? await getSetting(env.DB, 'tx_page_size_options')
         : (await env.DB?.prepare?.(`SELECT value FROM app_settings WHERE key = 'tx_page_size_options'`)?.first?.())?.value;
@@ -300,17 +302,6 @@ export async function handleGetAnalytics(request, env, auth) {
   try {
     const { searchParams } = new URL(request.url);
     const { whereSql, params } = buildFilterQuery(searchParams, auth, 't');
-
-    const summaryStmt = env.DB.prepare(
-      `SELECT
-         COALESCE(SUM(CASE WHEN t.tx_type = 'income' THEN t.amount ELSE 0 END), 0) AS total_income,
-         COALESCE(SUM(CASE WHEN t.tx_type = 'expense' THEN ABS(t.amount) ELSE 0 END), 0) AS total_expense,
-         COALESCE(SUM(CASE WHEN t.tx_type = 'income' THEN 1 ELSE 0 END), 0) AS income_count,
-         COALESCE(SUM(CASE WHEN t.tx_type = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
-         COUNT(*) AS tx_count
-       FROM transactions t
-       WHERE ${whereSql}`
-    ).bind(...params);
 
     const lockedSources = auth?.role === 'viewer' ? parseSourceIdsList(auth?.source_id) : null;
     const reqSourceId = searchParams.get('source_id')?.trim();
@@ -385,6 +376,8 @@ export async function handleGetAnalytics(request, env, auth) {
          COALESCE(s.balance, 0) AS balance,
          COALESCE(SUM(CASE WHEN t.tx_type = 'income' THEN t.amount ELSE 0 END), 0) AS income,
          COALESCE(SUM(CASE WHEN t.tx_type = 'expense' THEN ABS(t.amount) ELSE 0 END), 0) AS expense,
+         COALESCE(SUM(CASE WHEN t.tx_type = 'income' THEN 1 ELSE 0 END), 0) AS income_count,
+         COALESCE(SUM(CASE WHEN t.tx_type = 'expense' THEN 1 ELSE 0 END), 0) AS expense_count,
          COUNT(*) AS tx_count
        FROM transactions t
        LEFT JOIN cake_sources s ON s.id = t.source_id
@@ -393,8 +386,7 @@ export async function handleGetAnalytics(request, env, auth) {
        ORDER BY (income + expense) DESC`
     ).bind(...params);
 
-    const [summaryRes, balanceRes, dailyRes, topExpenseRes, topIncomeRes, bySourceRes] = await env.DB.batch([
-      summaryStmt,
+    const [balanceRes, dailyRes, topExpenseRes, topIncomeRes, bySourceRes] = await env.DB.batch([
       balanceStmt,
       dailyStmt,
       topExpenseStmt,
@@ -402,18 +394,40 @@ export async function handleGetAnalytics(request, env, auth) {
       bySourceStmt,
     ]);
 
-    const rawSummary = summaryRes.results?.[0] || {};
-    const totalIncome = Number(rawSummary.total_income || 0);
-    const totalExpense = Number(rawSummary.total_expense || 0);
+    const bySourceRows = bySourceRes.results || [];
+    let totalIncome = 0;
+    let totalExpense = 0;
+    let incomeCount = 0;
+    let expenseCount = 0;
+    let txCount = 0;
+    const bySource = bySourceRows.map((r) => {
+      const inc = Number(r.income || 0);
+      const exp = Number(r.expense || 0);
+      const cnt = Number(r.tx_count || 0);
+      totalIncome += inc;
+      totalExpense += exp;
+      incomeCount += Number(r.income_count || 0);
+      expenseCount += Number(r.expense_count || 0);
+      txCount += cnt;
+      return {
+        source_id: Number(r.source_id),
+        name: r.name || `Quỹ #${r.source_id}`,
+        balance: Number(r.balance || 0),
+        income: inc,
+        expense: exp,
+        net_flow: inc - exp,
+        tx_count: cnt,
+      };
+    });
 
     return jsonResponse({
       summary: {
         total_income: totalIncome,
         total_expense: totalExpense,
         net_flow: totalIncome - totalExpense,
-        income_count: Number(rawSummary.income_count || 0),
-        expense_count: Number(rawSummary.expense_count || 0),
-        tx_count: Number(rawSummary.tx_count || 0),
+        income_count: incomeCount,
+        expense_count: expenseCount,
+        tx_count: txCount,
         current_balance: Number(balanceRes.results?.[0]?.current_balance || 0),
       },
       daily_series: (dailyRes.results || []).map((r) => ({
@@ -421,15 +435,7 @@ export async function handleGetAnalytics(request, env, auth) {
         income: Number(r.income || 0),
         expense: Number(r.expense || 0),
       })),
-      by_source: (bySourceRes.results || []).map((r) => ({
-        source_id: Number(r.source_id),
-        name: r.name || `Quỹ #${r.source_id}`,
-        balance: Number(r.balance || 0),
-        income: Number(r.income || 0),
-        expense: Number(r.expense || 0),
-        net_flow: Number(r.income || 0) - Number(r.expense || 0),
-        tx_count: Number(r.tx_count || 0),
-      })),
+      by_source: bySource,
       top_counterparties: {
         expense: (topExpenseRes.results || []).map((r) => ({
           name: r.name,

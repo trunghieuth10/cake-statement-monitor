@@ -1364,7 +1364,7 @@ test('41. normalizeShareAlias & updateShareLinkAlias chống trùng alias và ch
               if (sql.includes('WHERE s.id = ?')) {
                 return links.find((l) => l.id === args[0]) || null;
               }
-              if (sql.includes('WHERE LOWER(alias) = ? AND revoked = 0 AND id != ?')) {
+              if (sql.includes('WHERE alias = ? AND revoked = 0 AND id != ?')) {
                 return links.find((l) => (l.alias || '').toLowerCase() === args[0] && l.revoked === 0 && l.id !== args[1]) || null;
               }
               return null;
@@ -3046,7 +3046,7 @@ test('77) Mã quỹ bất biến 6 ký tự (code): generateSourceCode, getSourc
         bind(...args) {
           return {
             async first() {
-              if (sql.includes('LOWER(s.code) = ?')) {
+              if (sql.includes('s.code = ?')) {
                 return rows.find((r) => String(r.code).toLowerCase() === String(args[0]).toLowerCase() && (!args[1] || String(r.chat_id) === String(args[1]))) || null;
               }
               if (sql.includes('s.job_no = ?')) {
@@ -3646,17 +3646,16 @@ test('87) Biểu đồ theo dõi theo từng quỹ (by_source) & chọn nhanh qu
         bind: (...args) => ({ sql, args }),
       }),
       async batch(stmts) {
-        assert.equal(stmts.length, 6, 'handleGetAnalytics phải chạy 6 câu query gồm cả by_source');
+        assert.equal(stmts.length, 5, 'handleGetAnalytics phải chạy 5 câu query (summary gộp vào by_source)');
         return [
-          { results: [{ total_income: 500000, total_expense: 200000, income_count: 2, expense_count: 1, tx_count: 3 }] },
           { results: [{ current_balance: 300000 }] },
           { results: [{ date: '2026-12-24', income: 500000, expense: 200000 }] },
           { results: [] },
           { results: [] },
           {
             results: [
-              { source_id: 1, name: 'Em bé', balance: 12000000, income: 300000, expense: 100000, tx_count: 2 },
-              { source_id: 2, name: 'Phòng NOC', balance: 8000000, income: 200000, expense: 100000, tx_count: 1 },
+              { source_id: 1, name: 'Em bé', balance: 12000000, income: 300000, expense: 100000, income_count: 1, expense_count: 1, tx_count: 2 },
+              { source_id: 2, name: 'Phòng NOC', balance: 8000000, income: 200000, expense: 100000, income_count: 1, expense_count: 0, tx_count: 1 },
             ],
           },
         ];
@@ -3670,6 +3669,9 @@ test('87) Biểu đồ theo dõi theo từng quỹ (by_source) & chọn nhanh qu
   );
   const body = await res.json();
   assert.equal(res.status, 200);
+  assert.equal(body.summary.total_income, 500000);
+  assert.equal(body.summary.total_expense, 200000);
+  assert.equal(body.summary.tx_count, 3);
   assert.equal(body.by_source.length, 2);
   assert.equal(body.by_source[0].name, 'Em bé');
   assert.equal(body.by_source[0].net_flow, 200000);
@@ -4059,4 +4061,303 @@ test('92) Vá pentest toàn diện (giữ nguyên H6–H10): S3 IPv6 SSRF, decod
   assert.ok(html.includes('j.controller?.abort()'));
   assert.ok(html.includes('const urlHasToken = urlParams.has(\'token\');'));
 });
+
+test('93) Phase 1 CPU: listBotUsers không trả password_hash/INSERT OR IGNORE, error-page cache & CSS gọn, buildCanonicalTxKey/parseCakeTime, ecdsaDerToRaw/decodeCbor maxNodes', async () => {
+  const { listBotUsers } = await import('../src/db/queries.js');
+  const { renderErrorPageHtml } = await import('../src/ui/error-page.js');
+  const { buildCanonicalTxKey, parseCakeTime } = await import('../src/cake/parser.js');
+  const { ecdsaDerToRaw, decodeCbor } = await import('../src/auth/webauthn.js');
+
+  // Bug #4: listBotUsers omits password_hash and avoids INSERT OR IGNORE write
+  const capturedSqls = [];
+  const fakeDb = {
+    prepare(sql) {
+      capturedSqls.push(sql);
+      return {
+        bind() { return this; },
+        async all() {
+          return {
+            results: [{ chat_id: '123', has_password: 1, sources_count: 2 }],
+          };
+        },
+      };
+    },
+  };
+  const users = await listBotUsers(fakeDb);
+  assert.equal(users.length, 1);
+  assert.equal(users[0].has_password, 1);
+  assert.equal('password_hash' in users[0], false);
+  assert.equal(capturedSqls.length, 1);
+  assert.doesNotMatch(capturedSqls[0], /INSERT\s+OR\s+IGNORE/i);
+  assert.doesNotMatch(capturedSqls[0], /,\s*u\.password_hash\b/i);
+  assert.match(capturedSqls[0], /AS\s+has_password/i);
+
+  // error-page.js compact CSS (< 12KB) and default cache hit
+  const err1 = renderErrorPageHtml({ status: 404, title: 'Không tìm thấy', message: 'Thử lại' });
+  const err2 = renderErrorPageHtml({ status: 404, title: 'Không tìm thấy', message: 'Thử lại' });
+  assert.ok(Buffer.byteLength(err1, 'utf8') < 12 * 1024, `error-page quá lớn: ${err1.length} bytes`);
+  assert.equal(err1, err2);
+  const errCustom = renderErrorPageHtml({ status: 403, title: 'Bị chặn', detail: '<script>x</script>' });
+  assert.ok(errCustom.includes('&lt;script&gt;x&lt;/script&gt;'));
+
+  // parser.js sync canonical key + parseCakeTime
+  const parsedTime = parseCakeTime('24/12/2026 10:30:00');
+  const keyA = buildCanonicalTxKey('ENC_1', {
+    txTimeStr: '24/12/2026 10:30:00',
+    txTimestamp: parsedTime.timestampSec,
+    txType: 'income',
+    amount: 150000,
+    description: 'Nguyen Van A',
+    detail: 'Chuyen khoan',
+  });
+  const keyB = buildCanonicalTxKey('ENC_1', {
+    txTimeStr: '24/12/2026 10:30:00',
+    txTimestamp: parsedTime.timestampSec,
+    txType: 'income',
+    amount: 150000,
+    description: 'Nguyen Van A',
+    detail: 'Chuyen khoan',
+  });
+  assert.equal(keyA, keyB);
+  assert.ok(keyA.length > 10);
+  assert.equal(parsedTime.timestampSec, Math.floor(Date.UTC(2026, 11, 24, 3, 30, 0) / 1000));
+
+  // webauthn.js ecdsaDerToRaw + decodeCbor maxNodes
+  const der = new Uint8Array([0x30, 0x06, 0x02, 0x01, 0x01, 0x02, 0x01, 0x02]);
+  const raw = ecdsaDerToRaw(der, 32);
+  assert.equal(raw.length, 64);
+  assert.equal(raw[31], 1);
+  assert.equal(raw[63], 2);
+  assert.throws(() => ecdsaDerToRaw(new Uint8Array([0x30, 0x02, 0x02, 0x01]), 32));
+  const manyItems = new Uint8Array([0x8a, 0, 1, 2, 3, 4, 5, 6, 7, 8, 9]);
+  assert.throws(() => decodeCbor(manyItems, 16, 5), /node|limit/i);
+});
+
+test('94) Phase 2 CPU: chart-png 4-bit indexed & CompressionStream, Base64 roundtrip, dedupe dryRun 0 SHA-256, S3 UNSIGNED-PAYLOAD & XML, persisted error_code, streaming 413', async () => {
+  const { renderBarChartPng, renderBarChartPngFast } = await import('../src/cake/chart-png.js');
+  const { base64UrlEncode, base64UrlDecode } = await import('../src/auth/webauthn.js');
+  const { dedupeTransactions, listScanLogs } = await import('../src/db/queries.js');
+  const { signS3Request, parseS3ListXml } = await import('../src/db/s3.js');
+  const { readJsonBodyWithLimit } = await import('../src/index.js');
+
+  // 4-bit indexed sync & async deflated PNG
+  const series = [
+    { date: '2026-12-20', income: 1200000, expense: 400000 },
+    { date: '2026-12-21', income: 500000, expense: 900000 },
+    { date: '2026-12-22', income: 2000000, expense: 350000 },
+  ];
+  const syncPng = renderBarChartPng(series, 'THU CHI');
+  const fastPng = await renderBarChartPngFast(series, 'THU CHI');
+  assert.deepEqual(Array.from(syncPng.slice(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.deepEqual(Array.from(fastPng.slice(0, 8)), [137, 80, 78, 71, 13, 10, 26, 10]);
+  assert.equal(syncPng[25], 3, 'PNG color type phải là 3 (indexed palette)');
+  assert.equal(syncPng[24], 4, 'PNG bit depth phải là 4-bit');
+  assert.ok(fastPng.length < syncPng.length, `fastPng (${fastPng.length}) phải nhỏ hơn syncPng (${syncPng.length})`);
+
+  // Base64URL roundtrip (uses Buffer fast path on Node)
+  const sampleBytes = new Uint8Array(256);
+  for (let i = 0; i < sampleBytes.length; i++) sampleBytes[i] = i;
+  const enc = base64UrlEncode(sampleBytes);
+  assert.deepEqual(Array.from(base64UrlDecode(enc)), Array.from(sampleBytes));
+
+  // dedupeTransactions dryRun performs zero SHA-256 digests
+  const origDigest = crypto.subtle.digest.bind(crypto.subtle);
+  let digestCalls = 0;
+  crypto.subtle.digest = async (...args) => {
+    digestCalls++;
+    return origDigest(...args);
+  };
+  try {
+    const fakeDedupeDb = {
+      prepare(sql) {
+        return {
+          bind() { return this; },
+          async all() {
+            if (/FROM transactions/i.test(sql)) {
+              return {
+                results: [
+                  { id: 1, source_id: 1, encoded_id: 'E1', tx_hash: 'old1', tx_time_str: '24/12/2026 10:00:00', tx_timestamp: 1798081200, tx_type: 'income', amount: 100000, description: 'A', detail: 'D', note: '' },
+                  { id: 2, source_id: 1, encoded_id: 'E1', tx_hash: 'old2', tx_time_str: '24/12/2026 10:00:00', tx_timestamp: 1798081200, tx_type: 'income', amount: 100000, description: 'A', detail: 'D', note: 'keep' },
+                ],
+              };
+            }
+            return { results: [] };
+          },
+          async run() { return { success: true }; },
+        };
+      },
+    };
+    const res = await dedupeTransactions(fakeDedupeDb, { dryRun: true });
+    assert.equal(res.duplicateCount, 1);
+    assert.equal(digestCalls, 0, 'dryRun dedupeTransactions không được gọi SHA-256');
+  } finally {
+    crypto.subtle.digest = origDigest;
+  }
+
+  // s3.js unsignedPayload option & XML entity decoding
+  const signed = await signS3Request({
+    method: 'PUT',
+    url: 'https://r2.example.com/my-bucket/backups/test.json',
+    region: 'auto',
+    accessKeyId: 'AKIAEXAMPLE',
+    secretAccessKey: 'SECRETEXAMPLE123456',
+    bodyBytes: new TextEncoder().encode('{"ok":true}'),
+    contentType: 'application/json',
+    unsignedPayload: true,
+    date: new Date('2026-12-25T00:00:00Z'),
+  });
+  assert.equal(signed.headers['x-amz-content-sha256'], 'UNSIGNED-PAYLOAD');
+  const parsedXml = parseS3ListXml('<ListBucketResult><Contents><Key>a&amp;b/c&lt;1&gt;.json</Key><Size>12</Size><LastModified>2026-12-25T00:00:00Z</LastModified></Contents></ListBucketResult>');
+  assert.equal(parsedXml[0].key, 'a&b/c<1>.json');
+
+  // listScanLogs returns persisted error_code directly
+  const fakeLogDb = {
+    prepare(sql) {
+      return {
+        bind() { return this; },
+        async all() {
+          if (/SELECT\s+l\./i.test(sql)) {
+            return {
+              results: [{
+                id: 1,
+                source_id: 1,
+                log_type: 'scan',
+                status: 'error',
+                error_code: 'HTTP_429',
+                error_message: 'Rate limited',
+                scanned_at: 1798081200,
+              }],
+            };
+          }
+          if (/GROUP BY/i.test(sql)) return { results: [{ error_code: 'HTTP_429', cnt: 1 }] };
+          return { results: [] };
+        },
+        async first() {
+          return { total: 1, scans: 1, webhooks: 0, jobs: 0, errors: 1, err_429: 1, err_5xx: 0, err_timeout: 0, partials: 0 };
+        },
+      };
+    },
+  };
+  const logRes = await listScanLogs(fakeLogDb, { limit: 10 });
+  assert.equal(logRes.items[0].error_code, 'HTTP_429');
+
+  // Streaming readJsonBodyWithLimit throws 413 and cancels reader early
+  let canceled = false;
+  const bigStream = new ReadableStream({
+    pull(controller) {
+      controller.enqueue(new Uint8Array(64).fill(65));
+    },
+    cancel() {
+      canceled = true;
+    },
+  });
+  const bigReq = new Request('https://example.com/api/test', {
+    method: 'POST',
+    body: bigStream,
+    duplex: 'half',
+    headers: { 'Content-Type': 'application/json' },
+  });
+  await assert.rejects(() => readJsonBodyWithLimit(bigReq, 100), (err) => err?.status === 413);
+  assert.equal(canceled, true, 'Phải cancel() stream ngay khi vượt giới hạn byte');
+});
+
+test('95) Phase 3 CPU: external static assets + ETag 304, /api/sources kèm quota, tối ưu UI batch/abort/throttle và getPbkdf2Iterations', async () => {
+  const {
+    handleStaticAssetRequest,
+    APP_CSS_PATH,
+    APP_JS_PATH,
+    APP_CLIENT_JS,
+    renderAppHtml,
+  } = await import('../src/ui/page.js');
+  const workerMod = await import('../src/index.js');
+  const { getPbkdf2Iterations } = workerMod;
+
+  // External assets 200, immutable, HEAD, ETag 304, null for unknown path
+  const cssRes = handleStaticAssetRequest(new Request(`https://example.com${APP_CSS_PATH}`));
+  assert.equal(cssRes.status, 200);
+  assert.match(cssRes.headers.get('Cache-Control'), /immutable/);
+  assert.match(cssRes.headers.get('Content-Type'), /text\/css/);
+  const cssEtag = cssRes.headers.get('ETag');
+  assert.ok(cssEtag);
+
+  const css304 = handleStaticAssetRequest(new Request(`https://example.com${APP_CSS_PATH}`, {
+    headers: { 'If-None-Match': `W/${cssEtag}` },
+  }));
+  assert.equal(css304.status, 304);
+
+  const jsHead = handleStaticAssetRequest(new Request(`https://example.com${APP_JS_PATH}`, { method: 'HEAD' }));
+  assert.equal(jsHead.status, 200);
+  assert.match(jsHead.headers.get('Content-Type'), /javascript/);
+  assert.equal(await jsHead.text(), '');
+
+  assert.equal(handleStaticAssetRequest(new Request('https://example.com/assets/app.deadbeef.js')), null);
+
+  // Worker fast-path returns 404 for unknown /assets/* without needing DB
+  const worker404 = await workerMod.default.fetch(new Request('https://example.com/assets/missing.js'), {}, {});
+  assert.equal(worker404.status, 404);
+
+  // externalAssets: true produces slim HTML linking external CSS/JS; default stays inline
+  const inlineHtml = renderAppHtml({ role: 'admin', cspNonce: 'n95' });
+  const slimHtml = renderAppHtml({ role: 'admin', cspNonce: 'n95', externalAssets: true });
+  assert.ok(slimHtml.includes(`<link rel="stylesheet" href="${APP_CSS_PATH}" />`));
+  assert.ok(slimHtml.includes(`<script nonce="n95" src="${APP_JS_PATH}" defer></script>`));
+  assert.ok(slimHtml.length < inlineHtml.length * 0.4, `slimHtml (${slimHtml.length}) phải nhỏ hơn nhiều so với inlineHtml (${inlineHtml.length})`);
+
+  // Phase 3 UI optimizations present in APP_CLIENT_JS
+  assert.ok(APP_CLIENT_JS.includes('includeAnalytics: false'));
+  assert.ok(APP_CLIENT_JS.includes('dashboardAbortCtrl'));
+  assert.ok(APP_CLIENT_JS.includes('logsAbortCtrl'));
+  assert.ok(APP_CLIENT_JS.includes('RESEND_BATCH_SIZE = 8'));
+  assert.ok(APP_CLIENT_JS.includes('resetIdleTimerThrottled'));
+  assert.ok(APP_CLIENT_JS.includes('ensureSettingsSubtabLoaded'));
+  assert.ok(APP_CLIENT_JS.includes('if (res.quota)'));
+
+  // getPbkdf2Iterations clamps [10000, 100000] and defaults to 100000
+  assert.equal(getPbkdf2Iterations({}), 100000);
+  assert.equal(getPbkdf2Iterations({ PBKDF2_ITERATIONS: 'invalid' }), 100000);
+  assert.equal(getPbkdf2Iterations({ PBKDF2_ITERATIONS: '5000' }), 10000);
+  assert.equal(getPbkdf2Iterations({ PBKDF2_ITERATIONS: '25000' }), 25000);
+  assert.equal(getPbkdf2Iterations({ PBKDF2_ITERATIONS: '500000' }), 100000);
+
+  // GET /api/sources embeds quota for authenticated non-viewer
+  const { signMagicToken } = await import('../src/telegram/auth.js');
+  const testSecret = 'phase3-test-secret-key-123456';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const adminToken = await signMagicToken({ role: 'admin', chat_id: 'admin', jti: 'jti-p3', exp: nowSec + 3600 }, testSecret);
+  const fakeEnv = {
+    AUTH_SECRET: testSecret,
+    DB: {
+      prepare(sql) {
+        return {
+          bind() { return this; },
+          async first() {
+            if (/FROM app_settings WHERE key = \?/i.test(sql)) return null;
+            if (/FROM user_sessions/i.test(sql)) {
+              return { jti: 'jti-p3', role: 'admin', chat_id: 'admin', auth_method: 'password', last_activity_at: nowSec, expires_at: nowSec + 3600, revoked: 0 };
+            }
+            if (/COUNT\(\*\)/i.test(sql)) return { cnt: 0 };
+            return null;
+          },
+          async all() { return { results: [] }; },
+          async run() { return { success: true }; },
+        };
+      },
+      async batch(stmts) {
+        return stmts.map(() => ({ results: [], success: true }));
+      },
+    },
+  };
+  const srcRes = await workerMod.default.fetch(
+    new Request('https://example.com/api/sources', {
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }),
+    fakeEnv,
+    { waitUntil() {} }
+  );
+  assert.equal(srcRes.status, 200);
+  const srcJson = await srcRes.json();
+  assert.ok(Array.isArray(srcJson.items));
+  assert.ok(srcJson.quota && typeof srcJson.quota === 'object', 'GET /api/sources phải trả kèm quota');
+});
+
 

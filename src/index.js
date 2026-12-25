@@ -6,6 +6,7 @@ import {
   upsertCakeSource,
   getSourcesByChat,
   getAllSources,
+  getPublicSources,
   getActiveSources,
   updateSourceSettings,
   updateSourceSettingsAdmin,
@@ -33,6 +34,7 @@ import {
   createSession,
   validateAndTouchSession,
   revokeSession,
+  revokeOwnedSession,
   listActiveAdminSessions,
   listAllActiveSessions,
   listActiveSessionsForUser,
@@ -45,6 +47,7 @@ import {
   saveWebAuthnChallenge,
   consumeWebAuthnChallenge,
   listAdminPasskeys,
+  hasAnyAdminPasskey,
   getAdminPasskeyById,
   createAdminPasskey,
   touchAdminPasskey,
@@ -53,6 +56,7 @@ import {
   buildShareAliasUrl,
   createShareLink,
   getShareLinkById,
+  getShareLinkStatusById,
   getShareLinkByAlias,
   updateShareLinkAlias,
   listShareLinks,
@@ -89,6 +93,7 @@ import {
   R2_LAST_STATUS_KEY,
   DEFAULT_R2_MAX_BACKUPS,
   DEFAULT_R2_INTERVAL_HOURS,
+  validateS3Endpoint,
   normalizeS3ConfigInput,
   formatBackupKey,
   maskSecretValue,
@@ -99,7 +104,7 @@ import {
   enforceS3Retention,
 } from './db/s3.js';
 import { runScheduledScan, scanSingleSource, applyStatementToSource, backfillSourceHistory } from './cron/scanner.js';
-import { extractTokenFromRequest, signMagicToken, verifyMagicToken } from './telegram/auth.js';
+import { extractTokenFromRequest, signMagicToken, verifyMagicToken, importSharedHmacKey } from './telegram/auth.js';
 import {
   generateChallenge,
   parseDeviceLabel,
@@ -123,7 +128,7 @@ import {
   normalizeSourceScope,
   parseTxPageSizeConfig,
 } from './api/analytics.js';
-import { renderAppHtml } from './ui/page.js';
+import { renderAppHtml, handleStaticAssetRequest } from './ui/page.js';
 import { renderErrorPageHtml } from './ui/error-page.js';
 
 const SECURITY_HEADERS = {
@@ -136,19 +141,50 @@ const SECURITY_HEADERS = {
 
 const MAX_IMPORT_BODY_BYTES = 2 * 1024 * 1024;
 const MAX_RESTORE_BODY_BYTES = 10 * 1024 * 1024;
+const indexTextEncoder = new TextEncoder();
+const indexTextDecoder = new TextDecoder();
 
-async function readJsonBodyWithLimit(request, maxBytes) {
+export async function readJsonBodyWithLimit(request, maxBytes) {
+  const limitMb = Math.round(maxBytes / (1024 * 1024));
+  const tooLargeErr = () => {
+    const err = new Error(`Dữ liệu tải lên vượt quá giới hạn ${limitMb} MB.`);
+    err.status = 413;
+    return err;
+  };
   const contentLength = Number(request.headers.get('content-length') || 0);
   if (Number.isFinite(contentLength) && contentLength > maxBytes) {
-    const err = new Error(`Dữ liệu tải lên vượt quá giới hạn ${Math.round(maxBytes / (1024 * 1024))} MB.`);
-    err.status = 413;
-    throw err;
+    try { await request.body?.cancel?.(); } catch {}
+    throw tooLargeErr();
+  }
+  if (request.body && typeof request.body.getReader === 'function') {
+    const reader = request.body.getReader();
+    const chunks = [];
+    let total = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > maxBytes) {
+          try { await reader.cancel(); } catch {}
+          throw tooLargeErr();
+        }
+        chunks.push(value);
+      }
+    } finally {
+      try { reader.releaseLock(); } catch {}
+    }
+    const merged = new Uint8Array(total);
+    let offset = 0;
+    for (let i = 0; i < chunks.length; i++) {
+      merged.set(chunks[i], offset);
+      offset += chunks[i].byteLength;
+    }
+    return JSON.parse(indexTextDecoder.decode(merged));
   }
   const raw = await request.text();
-  if (new TextEncoder().encode(raw).length > maxBytes) {
-    const err = new Error(`Dữ liệu tải lên vượt quá giới hạn ${Math.round(maxBytes / (1024 * 1024))} MB.`);
-    err.status = 413;
-    throw err;
+  if (indexTextEncoder.encode(raw).length > maxBytes) {
+    throw tooLargeErr();
   }
   return JSON.parse(raw);
 }
@@ -201,16 +237,6 @@ function json(data, status = 200) {
   });
 }
 
-function timingSafeEqual(a, b) {
-  if (typeof a !== 'string' || typeof b !== 'string') return false;
-  const maxLen = Math.max(a.length, b.length);
-  let diff = a.length ^ b.length;
-  for (let i = 0; i < maxLen; i++) {
-    diff |= (a.charCodeAt(i) || 0) ^ (b.charCodeAt(i) || 0);
-  }
-  return diff === 0;
-}
-
 function generateRandomPassword(length = 12) {
   const chars = 'ABCDEFGHJKLMNPQRSTUVWXYZabcdefghijkmnopqrstuvwxyz23456789';
   const bytes = new Uint8Array(length);
@@ -242,6 +268,14 @@ let secretsMigratedPromise = null;
 
 const CURRENT_SECRETS_MIGRATION_VERSION = '2026-12-17.1';
 
+export function getPbkdf2Iterations(env) {
+  const raw = env?.PBKDF2_ITERATIONS;
+  if (raw === undefined || raw === null || String(raw).trim() === '') return 100000;
+  const n = Number(raw);
+  if (!Number.isFinite(n)) return 100000;
+  return Math.max(10000, Math.min(100000, Math.trunc(n)));
+}
+
 async function migrateSensitiveDataAtRest(env) {
   if (!env?.DB) return;
   if (secretsMigratedPromise) return secretsMigratedPromise;
@@ -259,12 +293,14 @@ async function migrateSensitiveDataAtRest(env) {
       const loggedIn = await getSetting(env.DB, 'admin_logged_in');
       const storedPw = await getSetting(env.DB, 'admin_password');
       if (storedPw && !isPasswordHash(storedPw) && loggedIn === '1') {
-        const hashed = await hashPassword(storedPw);
+        const hashed = await hashPassword(storedPw, getPbkdf2Iterations(env));
         await setSetting(env.DB, 'admin_password', hashed);
         await deleteSetting(env.DB, 'admin_initial_password_once');
       } else if (loggedIn === '1') {
         const oncePw = await getSetting(env.DB, 'admin_initial_password_once');
         if (oncePw) await deleteSetting(env.DB, 'admin_initial_password_once');
+      } else if (!env.ADMIN_PASSWORD && !storedPw) {
+        await getOrInitAdminPassword(env);
       }
 
       // 2. Encrypt plaintext telegram_bot_token & telegram_webhook_secret at rest
@@ -303,7 +339,7 @@ async function getOrInitAdminPassword(env) {
     return { storedHash: String(env.ADMIN_PASSWORD).trim(), fromEnv: true };
   }
   const generated = generateRandomPassword(16);
-  const hashed = await hashPassword(generated);
+  const hashed = await hashPassword(generated, getPbkdf2Iterations(env));
   await setSetting(env.DB, 'admin_password', hashed);
   await deleteSetting(env.DB, 'admin_initial_password_once').catch(() => {});
   console.warn(`[CAKE-BOOTSTRAP] Initial Admin password generated (not exposed publicly): ${generated}`);
@@ -317,11 +353,14 @@ async function decryptSourceWebhookHeaders(source, masterSecret) {
   return { ...source, webhook_headers: dec || null };
 }
 
-async function loadR2S3Config(env) {
-  const raw = await getSetting(env.DB, R2_CONFIG_SETTING_KEY);
-  const lastBackupAt = Number((await getSetting(env.DB, R2_LAST_BACKUP_AT_KEY)) || 0) || 0;
+async function loadR2S3Config(env, { skipDecrypt = false } = {}) {
+  const [raw, lastBackupAtRaw, rawStatus] = await Promise.all([
+    getSetting(env.DB, R2_CONFIG_SETTING_KEY),
+    getSetting(env.DB, R2_LAST_BACKUP_AT_KEY),
+    getSetting(env.DB, R2_LAST_STATUS_KEY),
+  ]);
+  const lastBackupAt = Number(lastBackupAtRaw || 0) || 0;
   let lastStatus = null;
-  const rawStatus = await getSetting(env.DB, R2_LAST_STATUS_KEY);
   if (rawStatus) {
     try { lastStatus = JSON.parse(rawStatus); } catch {}
   }
@@ -342,14 +381,16 @@ async function loadR2S3Config(env) {
   if (!raw) return empty;
   try {
     const parsed = JSON.parse(raw);
-    const master = await getOrInitAuthSecret(env);
     let secretKey = String(parsed.secret_access_key || '').trim();
-    if (secretKey && isEncryptedSecret(secretKey)) {
-      secretKey = (await decryptSecret(secretKey, master)) || '';
-    }
     let backupPwd = String(parsed.backup_password || '').trim();
-    if (backupPwd && isEncryptedSecret(backupPwd)) {
-      backupPwd = (await decryptSecret(backupPwd, master)) || '';
+    if (!skipDecrypt && ((secretKey && isEncryptedSecret(secretKey)) || (backupPwd && isEncryptedSecret(backupPwd)))) {
+      const master = await getOrInitAuthSecret(env);
+      const [decSecret, decPwd] = await Promise.all([
+        secretKey && isEncryptedSecret(secretKey) ? decryptSecret(secretKey, master) : Promise.resolve(secretKey),
+        backupPwd && isEncryptedSecret(backupPwd) ? decryptSecret(backupPwd, master) : Promise.resolve(backupPwd),
+      ]);
+      secretKey = decSecret || '';
+      backupPwd = decPwd || '';
     }
     return {
       ...empty,
@@ -368,8 +409,10 @@ async function loadR2S3Config(env) {
 
 async function saveR2S3Config(env, cfg) {
   const master = await getOrInitAuthSecret(env);
-  const encSecret = cfg.secret_access_key ? await encryptSecret(cfg.secret_access_key, master) : '';
-  const encPwd = cfg.backup_password ? await encryptSecret(cfg.backup_password, master) : '';
+  const [encSecret, encPwd] = await Promise.all([
+    cfg.secret_access_key ? encryptSecret(cfg.secret_access_key, master) : Promise.resolve(''),
+    cfg.backup_password ? encryptSecret(cfg.backup_password, master) : Promise.resolve(''),
+  ]);
   const stored = {
     enabled: Boolean(cfg.enabled),
     endpoint: cfg.endpoint || '',
@@ -403,8 +446,8 @@ function toPublicR2Config(cfg) {
   };
 }
 
-async function performR2BackupNow(env, overridePassword = '') {
-  const cfg = await loadR2S3Config(env);
+async function performR2BackupNow(env, overridePassword = '', preloadedCfg = null) {
+  const cfg = preloadedCfg || await loadR2S3Config(env);
   const pwd = String(overridePassword || cfg.backup_password || '').trim();
   if (pwd.length < 8) {
     throw new Error('Cần cấu hình mật khẩu mã hóa bản sao lưu R2/S3 (tối thiểu 8 ký tự).');
@@ -433,18 +476,22 @@ async function performR2BackupNow(env, overridePassword = '') {
 
 async function maybeRunScheduledR2Backup(env) {
   if (!env?.DB) return null;
-  const cfg = await loadR2S3Config(env);
-  if (!cfg.enabled || !cfg.schedule_interval_hours || cfg.schedule_interval_hours <= 0) return null;
-  if (!cfg.endpoint || !cfg.bucket || !cfg.access_key_id || !cfg.secret_access_key || (cfg.backup_password || '').length < 8) {
+  const metaCfg = await loadR2S3Config(env, { skipDecrypt: true });
+  if (!metaCfg.enabled || !metaCfg.schedule_interval_hours || metaCfg.schedule_interval_hours <= 0) return null;
+  if (!metaCfg.endpoint || !metaCfg.bucket || !metaCfg.access_key_id || !metaCfg.secret_access_key || !metaCfg.backup_password) {
     return null;
   }
   const nowSec = Math.floor(Date.now() / 1000);
-  const intervalSec = cfg.schedule_interval_hours * 3600;
-  if (cfg.last_backup_at > 0 && (nowSec - cfg.last_backup_at) < intervalSec) {
+  const intervalSec = metaCfg.schedule_interval_hours * 3600;
+  if (metaCfg.last_backup_at > 0 && (nowSec - metaCfg.last_backup_at) < intervalSec) {
+    return null;
+  }
+  const fullCfg = await loadR2S3Config(env, { skipDecrypt: false });
+  if (!fullCfg.secret_access_key || (fullCfg.backup_password || '').length < 8) {
     return null;
   }
   try {
-    return await performR2BackupNow(env);
+    return await performR2BackupNow(env, '', fullCfg);
   } catch (err) {
     const failStatus = {
       ok: false,
@@ -477,7 +524,7 @@ function extractClientMeta(request) {
   return { userAgent, ipAddress, deviceLabel };
 }
 
-async function verifyActiveToken(token, env, request = null) {
+async function verifyActiveToken(token, env, request = null, preloadedShareRow = null) {
   const authSecret = await getOrInitAuthSecret(env);
   const verified = await verifyMagicToken(token, authSecret);
   if (!verified.valid) return verified;
@@ -488,7 +535,10 @@ async function verifyActiveToken(token, env, request = null) {
         return { valid: false, error: 'Liên kết chia sẻ đã bị thu hồi.' };
       }
       if (env?.DB) {
-        const linkRow = await getShareLinkById(env.DB, verified.payload.share_id);
+        const shareId = String(verified.payload.share_id);
+        const linkRow = (preloadedShareRow && String(preloadedShareRow.id) === shareId)
+          ? preloadedShareRow
+          : await getShareLinkStatusById(env.DB, shareId);
         if (!linkRow || Number(linkRow.revoked) === 1) {
           return { valid: false, error: 'Liên kết chia sẻ đã bị thu hồi.' };
         }
@@ -501,8 +551,8 @@ async function verifyActiveToken(token, env, request = null) {
     }
     // Phiên viewer không phải public share (ví dụ thành viên nhóm mở từ /config) vẫn phải kiểm tra idle/revoke nếu có jti
     if (env?.DB && verified.payload?.jti) {
-      const meta = request ? extractClientMeta(request) : null;
-      const sess = await validateAndTouchSession(env.DB, verified.payload.jti, Math.floor(Date.now() / 1000), meta);
+      const getMeta = request ? () => extractClientMeta(request) : null;
+      const sess = await validateAndTouchSession(env.DB, verified.payload.jti, Math.floor(Date.now() / 1000), getMeta);
       if (!sess.valid) {
         return { valid: false, error: sess.error };
       }
@@ -510,8 +560,8 @@ async function verifyActiveToken(token, env, request = null) {
     return verified;
   }
   if (env?.DB && verified.payload?.jti) {
-    const meta = request ? extractClientMeta(request) : null;
-    const sess = await validateAndTouchSession(env.DB, verified.payload.jti, Math.floor(Date.now() / 1000), meta);
+    const getMeta = request ? () => extractClientMeta(request) : null;
+    const sess = await validateAndTouchSession(env.DB, verified.payload.jti, Math.floor(Date.now() / 1000), getMeta);
     if (!sess.valid) {
       return { valid: false, error: sess.error };
     }
@@ -519,8 +569,8 @@ async function verifyActiveToken(token, env, request = null) {
   return verified;
 }
 
-async function authenticateApi(request, env) {
-  const token = extractTokenFromRequest(request);
+async function authenticateApi(request, env, preParsedUrl = null) {
+  const token = extractTokenFromRequest(request, preParsedUrl);
   const verified = await verifyActiveToken(token, env, request);
   if (!verified.valid) return null;
   return verified.payload;
@@ -555,7 +605,7 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
   const encodedId = extractEncodedId(rawUrlOrId);
   const sourceUrl = `https://statement.cake.vn/view?encoded_id=${encodedId}`;
 
-  const preview = await fetchCakeStatement(encodedId, { maxPages: 1 });
+  const preview = await fetchCakeStatement(encodedId, { maxPages: 5 });
   const g = preview.groupInfo || {};
 
   const masterSecret = await getOrInitAuthSecret(env);
@@ -584,12 +634,12 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
     allowedInternalHosts: internalBindings,
   });
 
-  await scanSingleSource(env, source, {
+  await applyStatementToSource(env, source, preview, {
     notifyCallback: (ev) => sendNotifyEvent(env, ev),
     sendInitialSummary: Boolean(meta.sendInitialSummary),
   });
 
-  return source;
+  return normWhHeaders !== undefined ? { ...source, webhook_headers: normWhHeaders || null } : source;
 }
 
 
@@ -620,8 +670,14 @@ function normalizeDomain(input) {
   return raw;
 }
 
+let _allowedDomainsCache = { raw: undefined, list: [] };
+
 export function parseAllowedDomains(raw) {
-  const parts = String(raw || '')
+  const key = raw === null || raw === undefined ? '' : String(raw);
+  if (_allowedDomainsCache.raw === key) {
+    return [..._allowedDomainsCache.list];
+  }
+  const parts = key
     .split(/[\s,;]+/)
     .map((x) => x.trim())
     .filter(Boolean);
@@ -634,7 +690,8 @@ export function parseAllowedDomains(raw) {
       out.push(d);
     }
   }
-  return out;
+  _allowedDomainsCache = { raw: key, list: out };
+  return [...out];
 }
 
 export function normalizeAllowedDomainsStr(raw) {
@@ -827,7 +884,8 @@ export async function importTransactionsToSource(db, source, rawItems) {
   if (rawItems.length > 500) {
     throw new Error('Mỗi lần import tối đa 500 giao dịch.');
   }
-  const normalized = [];
+  const staged = [];
+  const encKey = source.encoded_id || String(source.id);
   for (const item of rawItems) {
     const rawAmt = Number(String(item.amount ?? '').replace(/[^\d-]/g, ''));
     if (!Number.isFinite(rawAmt) || rawAmt === 0) continue;
@@ -849,16 +907,7 @@ export async function importTransactionsToSource(db, source, rawItems) {
     const detail = String(item.detail || '').trim();
     const note = String(item.note || '').trim();
 
-    const txHash = await computeTxHash(source.encoded_id || String(source.id), {
-      time: txTimeStr,
-      amount: signedAmt,
-      title,
-      description,
-      detail,
-    });
-
-    normalized.push({
-      txHash,
+    staged.push({
       title,
       description,
       detail,
@@ -869,6 +918,26 @@ export async function importTransactionsToSource(db, source, rawItems) {
       txTimestamp,
       isRefund: false,
     });
+  }
+
+  const normalized = [];
+  const HASH_CHUNK = 50;
+  for (let i = 0; i < staged.length; i += HASH_CHUNK) {
+    const chunk = staged.slice(i, i + HASH_CHUNK);
+    const hashes = await Promise.all(
+      chunk.map((row) =>
+        computeTxHash(encKey, {
+          time: row.txTimeStr,
+          amount: row.amount,
+          title: row.title,
+          description: row.description,
+          detail: row.detail,
+        })
+      )
+    );
+    for (let j = 0; j < chunk.length; j++) {
+      normalized.push({ txHash: hashes[j], ...chunk[j] });
+    }
   }
 
   if (!normalized.length) {
@@ -1055,7 +1124,7 @@ const botDeps = {
     await revokeAllShareLinks(env.DB);
     return shareVersion;
   },
-  importCsvToSource: async (env, { chatId, isAdmin, sourceId, csvText, byId = false }) => {
+  importCsvToSource: async (env, { chatId, isAdmin, sourceId, csvText, parsedItems = null, byId = false }) => {
     const rawRef = String(sourceId ?? '').trim().replace(/^#/, '');
     const isNum = /^\d+$/.test(rawRef);
     const source = !isNum
@@ -1064,7 +1133,7 @@ const botDeps = {
         ? (isAdmin ? await getSourceByIdAdmin(env.DB, Number(rawRef)) : await getSourceById(env.DB, Number(rawRef), String(chatId)))
         : (await resolveSourceForChat(env.DB, chatId, rawRef)) || (isAdmin ? await getSourceByIdAdmin(env.DB, Number(rawRef)) : null));
     if (!source) throw new Error(`Không tìm thấy quỹ #${sourceId}.`);
-    const rawItems = parseCsvImport(String(csvText || ''));
+    const rawItems = Array.isArray(parsedItems) ? parsedItems : parseCsvImport(String(csvText || ''));
     const stats = await importTransactionsToSource(env.DB, source, rawItems);
     return { source, ...stats };
   },
@@ -1127,12 +1196,19 @@ const botDeps = {
 
 export default {
   async fetch(request, env, ctx) {
+    const url = new URL(request.url);
+    const { pathname } = url;
+
+    if (pathname.startsWith('/assets/')) {
+      const assetRes = handleStaticAssetRequest(request);
+      if (assetRes) return assetRes;
+      return new Response('Not Found', { status: 404, headers: SECURITY_HEADERS });
+    }
+
     if (env?.DB) {
       await ensureSchema(env.DB);
       await migrateSensitiveDataAtRest(env);
     }
-    const url = new URL(request.url);
-    const { pathname } = url;
 
     if (pathname === '/healthz' && request.method === 'GET') {
       const deep = url.searchParams.get('deep') === '1';
@@ -1159,8 +1235,9 @@ export default {
       }
     }
 
+    let allowedDomains = [];
     if (env?.DB) {
-      const allowedDomains = parseAllowedDomains(await getSetting(env.DB, 'allowed_domain'));
+      allowedDomains = parseAllowedDomains(await getSetting(env.DB, 'allowed_domain'));
       if (allowedDomains.length > 0) {
         const reqHost = url.host.toLowerCase();
         const reqHostname = url.hostname.toLowerCase();
@@ -1206,7 +1283,7 @@ export default {
         const botToken = await getTelegramBotToken(env);
         if (botToken) {
           const synced = await getSetting(env.DB, 'telegram_webhook_synced');
-          const allowedDomain = await getAllowedDomain(env.DB);
+          const allowedDomain = allowedDomains[0] || '';
           if (synced !== '1' && allowedDomain) {
             const whSecret = await getOrInitWebhookSecret(env);
             ctx.waitUntil(syncTelegramWebhook(env, `https://${allowedDomain}`, whSecret).catch(() => {}));
@@ -1214,30 +1291,22 @@ export default {
         }
       }
 
-      if (!initialContext.token && !env.ADMIN_PASSWORD) {
-        const loggedIn = await getSetting(env.DB, 'admin_logged_in');
-        if (loggedIn !== '1') {
-          // Khởi tạo mật khẩu Admin trong D1 nếu chưa có (chỉ in ra server log, không trả ra HTML công khai)
-          await getOrInitAdminPassword(env);
-        }
-      }
-
-      const [appName, txTableCfg, sessionIdleTimeoutMinutes, passkeyList] = await Promise.all([
+      const [appName, txTableCfg, sessionIdleTimeoutMinutes, passkeyAvailable] = await Promise.all([
         getAppName(env?.DB),
         getTxTableConfig(env?.DB),
         env?.DB ? getSessionIdleTimeoutMinutes(env.DB).catch(() => 5) : Promise.resolve(5),
-        !initialContext.token && env?.DB ? listAdminPasskeys(env.DB).catch(() => []) : Promise.resolve(null),
+        !initialContext.token && env?.DB ? hasAnyAdminPasskey(env.DB).catch(() => false) : Promise.resolve(null),
       ]);
       initialContext.appName = appName;
       initialContext.pageSizeOptions = txTableCfg.pageSizeOptions;
       initialContext.defaultPageSize = txTableCfg.defaultPageSize;
       initialContext.sessionIdleTimeoutMinutes = sessionIdleTimeoutMinutes;
-      if (Array.isArray(passkeyList)) {
-        initialContext.passkeyAvailable = passkeyList.length > 0;
+      if (passkeyAvailable !== null) {
+        initialContext.passkeyAvailable = passkeyAvailable;
       }
       const cspNonce = generateCspNonce();
       initialContext.cspNonce = cspNonce;
-      return new Response(renderAppHtml(initialContext), {
+      return new Response(renderAppHtml({ ...initialContext, externalAssets: true }), {
         headers: {
           'Content-Type': 'text/html; charset=utf-8',
           'Content-Security-Policy': buildHtmlCsp(cspNonce),
@@ -1269,7 +1338,7 @@ export default {
         }
 
         const { storedHash, fromEnv } = await getOrInitAdminPassword(env);
-        const pwCheck = await verifyPassword(inputPassword, storedHash);
+        const pwCheck = await verifyPassword(inputPassword, storedHash, getPbkdf2Iterations(env));
         if (!pwCheck.ok) {
           const failCount = Number((await getSetting(env.DB, failKey)) || 0) + 1;
           await setSetting(env.DB, failKey, String(failCount));
@@ -1285,7 +1354,7 @@ export default {
         await deleteSetting(env.DB, lockKey);
         if (!fromEnv) {
           if (pwCheck.needsRehash) {
-            await setSetting(env.DB, 'admin_password', await hashPassword(inputPassword));
+            await setSetting(env.DB, 'admin_password', await hashPassword(inputPassword, getPbkdf2Iterations(env)));
           }
           await setSetting(env.DB, 'admin_logged_in', '1');
           await deleteSetting(env.DB, 'admin_initial_password_once');
@@ -1443,10 +1512,57 @@ export default {
     }
 
     if (pathname.startsWith('/api/')) {
-      const auth = await authenticateApi(request, env);
+      const auth = await authenticateApi(request, env, url);
       if (!auth) return json({ error: 'Unauthorized' }, 401);
       const isAdmin = auth.role === 'admin';
       const isViewer = auth.role === 'viewer';
+
+      if (request.method === 'GET') {
+        if (pathname === '/api/transactions') {
+          return handleGetTransactions(request, env, auth);
+        }
+        if (pathname === '/api/analytics') {
+          return handleGetAnalytics(request, env, auth);
+        }
+        if (pathname === '/api/sources') {
+          if (isViewer) {
+            const allowedIds = parseSourceIdsList(auth.source_id);
+            const list = await getPublicSources(env.DB, auth.chat_id, allowedIds);
+            const safeItems = list.map((s) => ({
+              id: s.id,
+              job_no: s.job_no,
+              alias_name: s.alias_name,
+              balance: s.balance,
+              total_income: s.total_income,
+              total_expense: s.total_expense,
+              last_scan_at: s.last_scan_at,
+              is_active: s.is_active,
+              backfill_done: s.backfill_done,
+            }));
+            return json({ items: safeItems });
+          }
+
+          const [rawItems, masterSec, scanPolicy, quota] = await Promise.all([
+            isAdmin ? getAllSources(env.DB) : getSourcesByChat(env.DB, auth.chat_id),
+            getOrInitAuthSecret(env),
+            getScanPolicy(env.DB).catch(() => ({ maxConsecutiveErrors: 3 })),
+            getUserQuota(env.DB, auth.chat_id, isAdmin).catch(() => null),
+          ]);
+          const maxConsecutiveErrors = Math.max(1, Number(scanPolicy?.maxConsecutiveErrors || 3));
+          const items = await Promise.all(
+            rawItems.map(async (s) => ({
+              ...(await decryptSourceWebhookHeaders(s, masterSec)),
+              max_consecutive_scan_errors: maxConsecutiveErrors,
+            }))
+          );
+          return json({ items, max_consecutive_scan_errors: maxConsecutiveErrors, quota });
+        }
+        if (pathname === '/api/quota') {
+          if (isViewer) return json({ error: 'Public mode has no quota.' }, 403);
+          const quota = await getUserQuota(env.DB, auth.chat_id, isAdmin);
+          return json(quota);
+        }
+      }
 
       if (pathname === '/api/auth/logout' && request.method === 'POST') {
         if (auth.jti && !isViewer) {
@@ -1481,8 +1597,10 @@ export default {
 
       if (pathname === '/api/me/sessions' && request.method === 'GET') {
         if (isViewer) return json({ error: 'Chế độ chỉ xem không có phiên đăng nhập.' }, 403);
-        const rows = await listActiveSessionsForUser(env.DB, auth.chat_id, isAdmin);
-        const idleTimeoutMinutes = await getSessionIdleTimeoutMinutes(env.DB);
+        const [rows, idleTimeoutMinutes] = await Promise.all([
+          listActiveSessionsForUser(env.DB, auth.chat_id, isAdmin),
+          getSessionIdleTimeoutMinutes(env.DB),
+        ]);
         const items = rows.map((r) => ({
           jti: r.jti,
           role: r.role,
@@ -1517,11 +1635,10 @@ export default {
         if (!targetJti || targetJti.length > 128) {
           return json({ error: 'Mã phiên không hợp lệ.' }, 400);
         }
-        const mySessions = await listActiveSessionsForUser(env.DB, auth.chat_id, isAdmin);
-        if (!mySessions.some((s) => s.jti === targetJti)) {
+        const revoked = await revokeOwnedSession(env.DB, targetJti, auth.chat_id, isAdmin);
+        if (!revoked) {
           return json({ error: 'Không tìm thấy phiên của bạn.' }, 404);
         }
-        await revokeSession(env.DB, targetJti);
         return json({ ok: true, revoked_current: Boolean(auth.jti && targetJti === auth.jti) });
       }
 
@@ -1571,14 +1688,14 @@ export default {
                 return json({ error: 'Vui lòng nhập mật khẩu hiện tại.' }, 400);
               }
               const { storedHash } = await getOrInitAdminPassword(env);
-              const pwCheck = await verifyPassword(currentPassword, storedHash);
+              const pwCheck = await verifyPassword(currentPassword, storedHash, getPbkdf2Iterations(env));
               if (!pwCheck.ok) {
                 return await recordPwFailure();
               }
               await deleteSetting(env.DB, pwFailKey);
               await deleteSetting(env.DB, pwLockKey);
             }
-            await setSetting(env.DB, 'admin_password', await hashPassword(newPassword));
+            await setSetting(env.DB, 'admin_password', await hashPassword(newPassword, getPbkdf2Iterations(env)));
             await setSetting(env.DB, 'admin_logged_in', '1');
             await deleteSetting(env.DB, 'admin_initial_password_once');
             if (auth.jti) {
@@ -1598,14 +1715,14 @@ export default {
             if (!currentPassword) {
               return json({ error: 'Vui lòng nhập mật khẩu hiện tại.' }, 400);
             }
-            const pwCheck = await verifyPassword(currentPassword, existingHash);
+            const pwCheck = await verifyPassword(currentPassword, existingHash, getPbkdf2Iterations(env));
             if (!pwCheck.ok) {
               return await recordPwFailure();
             }
             await deleteSetting(env.DB, pwFailKey);
             await deleteSetting(env.DB, pwLockKey);
           }
-          await setUserPasswordHash(env.DB, auth.chat_id, await hashPassword(newPassword));
+          await setUserPasswordHash(env.DB, auth.chat_id, await hashPassword(newPassword, getPbkdf2Iterations(env)));
           if (auth.jti) {
             await revokeOtherUserSessions(env.DB, auth.chat_id, auth.jti, false);
           }
@@ -1958,16 +2075,46 @@ export default {
 
       if (pathname === '/api/admin/settings' && request.method === 'GET') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xem cài đặt hệ thống.' }, 403);
-        const webhookSecret = await getOrInitWebhookSecret(env);
-        const botToken = await getTelegramBotToken(env);
-        let webhookSynced = (await getSetting(env.DB, 'telegram_webhook_synced')) === '1';
+        const availableServiceBindings = listAvailableServiceBindings(env);
+        const [
+          webhookSecret,
+          botToken,
+          webhookSyncedRaw,
+          allowedDomainRaw,
+          botUsernameRaw,
+          botNameRaw,
+          telegramAdminUsers,
+          telegramMenuConfig,
+          rawGroupAdminOnly,
+          groupSendTokenToGroupRaw,
+          appName,
+          txTableCfg,
+          scanPolicy,
+          internalWebhookBindings,
+        ] = await Promise.all([
+          getOrInitWebhookSecret(env),
+          getTelegramBotToken(env),
+          getSetting(env.DB, 'telegram_webhook_synced'),
+          getSetting(env.DB, 'allowed_domain'),
+          getSetting(env.DB, 'telegram_bot_username'),
+          getSetting(env.DB, 'telegram_bot_name'),
+          getTelegramAdminUsers(env.DB),
+          getTelegramMenuConfig(env.DB),
+          getSetting(env.DB, 'group_admin_only_edit'),
+          getSetting(env.DB, 'group_send_token_to_group'),
+          getAppName(env.DB),
+          getTxTableConfig(env.DB),
+          getScanPolicy(env.DB),
+          getInternalWebhookBindings(env.DB, env),
+        ]);
+        let webhookSynced = webhookSyncedRaw === '1';
         if (!webhookSynced && botToken) {
           const syncRes = await syncTelegramWebhook(env, url.origin, webhookSecret);
           webhookSynced = syncRes.ok;
         }
-        const allowedDomain = (await getSetting(env.DB, 'allowed_domain')) || '';
-        const botUsername = (await getSetting(env.DB, 'telegram_bot_username')) || '';
-        let botName = (await getSetting(env.DB, 'telegram_bot_name')) || '';
+        const allowedDomain = allowedDomainRaw || '';
+        const botUsername = botUsernameRaw || '';
+        let botName = botNameRaw || '';
         if (!botName && botToken) {
           try {
             const nameRes = await fetch(`https://api.telegram.org/bot${botToken}/getMyName`);
@@ -1978,15 +2125,8 @@ export default {
             }
           } catch {}
         }
-        const telegramAdminUsers = await getTelegramAdminUsers(env.DB);
-        const telegramMenuConfig = await getTelegramMenuConfig(env.DB);
-        const rawGroupAdminOnly = await getSetting(env.DB, 'group_admin_only_edit');
         const groupAdminOnlyEdit = rawGroupAdminOnly !== '0';
-        const groupSendTokenToGroup = (await getSetting(env.DB, 'group_send_token_to_group')) === '1';
-        const appName = await getAppName(env.DB);
-        const txTableCfg = await getTxTableConfig(env.DB);
-        const scanPolicy = await getScanPolicy(env.DB);
-        const internalWebhookBindings = await getInternalWebhookBindings(env.DB, env);
+        const groupSendTokenToGroup = groupSendTokenToGroupRaw === '1';
         return json({
           app_name: appName,
           default_app_name: DEFAULT_APP_NAME,
@@ -1997,7 +2137,7 @@ export default {
           log_retention_days: scanPolicy.logRetentionDays,
           log_level: scanPolicy.logLevel,
           internal_webhook_bindings: formatInternalWebhookBindings(internalWebhookBindings),
-          available_service_bindings: listAvailableServiceBindings(env),
+          available_service_bindings: availableServiceBindings,
           allowed_domain: allowedDomain,
           webhook_secret: webhookSecret,
           webhook_synced: webhookSynced,
@@ -2656,50 +2796,6 @@ export default {
         }
       }
 
-      if (pathname === '/api/quota' && request.method === 'GET') {
-        if (isViewer) return json({ error: 'Public mode has no quota.' }, 403);
-        const quota = await getUserQuota(env.DB, auth.chat_id, isAdmin);
-        return json(quota);
-      }
-
-      if (pathname === '/api/sources' && request.method === 'GET') {
-        if (isViewer) {
-          const allVisible = String(auth.chat_id) === 'all'
-            ? await getAllSources(env.DB)
-            : await getSourcesByChat(env.DB, auth.chat_id);
-          const allowedIds = parseSourceIdsList(auth.source_id);
-          const list = allowedIds
-            ? allVisible.filter((s) => allowedIds.includes(Number(s.id)))
-            : allVisible;
-          const safeItems = list.map((s) => ({
-            id: s.id,
-            job_no: s.job_no,
-            alias_name: s.alias_name,
-            balance: s.balance,
-            total_income: s.total_income,
-            total_expense: s.total_expense,
-            last_scan_at: s.last_scan_at,
-            is_active: s.is_active,
-            backfill_done: s.backfill_done,
-          }));
-          return json({ items: safeItems });
-        }
-
-        const [rawItems, masterSec, scanPolicy] = await Promise.all([
-          isAdmin ? getAllSources(env.DB) : getSourcesByChat(env.DB, auth.chat_id),
-          getOrInitAuthSecret(env),
-          getScanPolicy(env.DB).catch(() => ({ maxConsecutiveErrors: 3 })),
-        ]);
-        const maxConsecutiveErrors = Math.max(1, Number(scanPolicy?.maxConsecutiveErrors || 3));
-        const items = await Promise.all(
-          rawItems.map(async (s) => ({
-            ...(await decryptSourceWebhookHeaders(s, masterSec)),
-            max_consecutive_scan_errors: maxConsecutiveErrors,
-          }))
-        );
-        return json({ items, max_consecutive_scan_errors: maxConsecutiveErrors });
-      }
-
       if (isViewer && !['/api/transactions', '/api/analytics', '/api/export/csv'].includes(pathname)) {
         return json({ error: 'Chế độ chỉ xem (Public Dashboard) không có quyền chỉnh sửa.' }, 403);
       }
@@ -2757,7 +2853,9 @@ export default {
             webhookHeaders: body.webhook_headers,
             sendInitialSummary: false,
           });
-          const safeSource = await decryptSourceWebhookHeaders(source, await getOrInitAuthSecret(env));
+          const safeSource = (source?.webhook_headers && isEncryptedSecret(source.webhook_headers))
+            ? await decryptSourceWebhookHeaders(source, await getOrInitAuthSecret(env))
+            : source;
           return json({ ok: true, source: safeSource }, 201);
         } catch (err) {
           return json({ error: err.message }, 400);
@@ -2795,12 +2893,15 @@ export default {
             }
           }
           let updated;
+          let plainPatchWebhookHeaders = undefined;
+          let masterSecPatch = null;
           try {
-            const masterSecPatch = await getOrInitAuthSecret(env);
+            masterSecPatch = await getOrInitAuthSecret(env);
             const internalBindingsPatch = (isAdmin && body.webhook_url !== undefined) ? await getInternalWebhookBindings(env.DB, env) : [];
             let encPatchWebhookHeaders = undefined;
             if (body.webhook_headers !== undefined) {
               const normWh = normalizeWebhookHeaders(body.webhook_headers);
+              plainPatchWebhookHeaders = normWh || null;
               encPatchWebhookHeaders = normWh ? await encryptSecret(normWh, masterSecPatch) : null;
             }
             updated = isAdmin
@@ -2836,7 +2937,9 @@ export default {
             return json({ error: err.message }, 400);
           }
           if (!updated) return json({ error: 'Not found' }, 404);
-          const safeUpdated = await decryptSourceWebhookHeaders(updated, await getOrInitAuthSecret(env));
+          const safeUpdated = plainPatchWebhookHeaders !== undefined
+            ? { ...updated, webhook_headers: plainPatchWebhookHeaders }
+            : await decryptSourceWebhookHeaders(updated, masterSecPatch || await getOrInitAuthSecret(env));
           return json({ ok: true, source: safeUpdated });
         }
         if (request.method === 'DELETE') {
@@ -2961,10 +3064,6 @@ export default {
         return json(res);
       }
 
-      if (pathname === '/api/transactions' && request.method === 'GET') {
-        return handleGetTransactions(request, env, auth);
-      }
-
       if (pathname === '/api/transactions/import' && request.method === 'POST') {
         if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền import.' }, 403);
         try {
@@ -3017,13 +3116,27 @@ export default {
             wantWebhook ? getOrInitAuthSecret(env) : Promise.resolve(null),
             wantWebhook ? getInternalWebhookBindings(env.DB, env) : Promise.resolve([]),
           ]);
+          const resendHmacKey = (wantWebhook && masterSecResend)
+            ? await importSharedHmacKey(String(masterSecResend)).catch(() => null)
+            : null;
+
+          const placeholders = txIds.map(() => '?').join(', ');
+          const txSql = isAdmin
+            ? `SELECT * FROM transactions WHERE id IN (${placeholders})`
+            : `SELECT * FROM transactions WHERE id IN (${placeholders}) AND chat_id = ?`;
+          const txParams = isAdmin ? txIds : [...txIds, String(auth.chat_id)];
+          const txRowsRes = await env.DB.prepare(txSql).bind(...txParams).all();
+          const txById = new Map();
+          for (const row of txRowsRes?.results || []) {
+            txById.set(Number(row.id), row);
+          }
 
           const sourceCache = new Map();
           const getCachedSource = async (sourceId) => {
             if (!sourceCache.has(sourceId)) {
-              sourceCache.set(sourceId, await getSourceByIdAdmin(env.DB, sourceId));
+              sourceCache.set(sourceId, getSourceByIdAdmin(env.DB, sourceId));
             }
-            return sourceCache.get(sourceId);
+            return await sourceCache.get(sourceId);
           };
 
           let sentCount = 0;
@@ -3032,12 +3145,14 @@ export default {
           let telegramSentCount = 0;
           let webhookSentCount = 0;
           const errors = [];
+          const results = [];
 
           const processOneTx = async (id) => {
-            const tx = await getTransactionById(env.DB, id, isAdmin ? null : auth.chat_id);
+            const tx = txById.get(Number(id));
             if (!tx) {
               failedCount++;
               errors.push(`#${id}: Không tìm thấy giao dịch`);
+              results.push({ id, status: 'error', telegram_sent: false, webhook_sent: false, error: 'Không tìm thấy giao dịch' });
               return;
             }
 
@@ -3118,7 +3233,7 @@ export default {
                       type: 'new_transaction',
                       source: src,
                       transaction: txPayload,
-                    }, masterSecResend, { env, internalBindings: internalBindingsResend });
+                    }, masterSecResend, { env, internalBindings: internalBindingsResend, hmacKey: resendHmacKey });
                     await insertWebhookLog(env.DB, {
                       sourceId: src.id,
                       ok: Boolean(whRes?.ok),
@@ -3158,11 +3273,15 @@ export default {
             if (whItemOk) webhookSentCount++;
             if (anySuccess) {
               sentCount++;
+              results.push({ id, status: 'ok', telegram_sent: teleItemOk, webhook_sent: whItemOk, error: '' });
             } else if (skippedNoChannel && itemErrors.length === 0) {
               skippedCount++;
+              results.push({ id, status: 'skip', telegram_sent: false, webhook_sent: false, error: 'Bỏ qua (chưa cấu hình kênh)' });
             } else {
+              const errMsg = itemErrors.join('; ') || 'Không gửi được';
               failedCount++;
-              errors.push(`#${id}: ${itemErrors.join('; ') || 'Không gửi được'}`);
+              errors.push(`#${id}: ${errMsg}`);
+              results.push({ id, status: 'error', telegram_sent: teleItemOk, webhook_sent: whItemOk, error: errMsg });
             }
           };
 
@@ -3184,6 +3303,7 @@ export default {
             webhook_sent_count: webhookSentCount,
             failed_count: failedCount,
             errors: errors.slice(0, 5),
+            results,
           }, sentCount > 0 ? 200 : 400);
         } catch (err) {
           return json({ error: err?.message || 'Không thể gửi lại giao dịch.' }, 400);
@@ -3303,9 +3423,6 @@ export default {
           return json({ ok: true });
         }
       }
-      if (pathname === '/api/analytics' && request.method === 'GET') {
-        return handleGetAnalytics(request, env, auth);
-      }
       if (pathname === '/api/export/csv' && request.method === 'GET') {
         return handleExportCsv(request, env, auth);
       }
@@ -3341,7 +3458,7 @@ export default {
                 token = '';
               }
               if (token) {
-                const verified = await verifyActiveToken(token, env);
+                const verified = await verifyActiveToken(token, env, null, shareRow);
                 if (verified.valid) {
                   initialContext = {
                     token,
@@ -3365,12 +3482,11 @@ export default {
               }
             }
             if (!initialContext.token && env?.DB) {
-              const passkeyList = await listAdminPasskeys(env.DB).catch(() => []);
-              initialContext.passkeyAvailable = passkeyList.length > 0;
+              initialContext.passkeyAvailable = await hasAnyAdminPasskey(env.DB).catch(() => false);
             }
             const cspNonce = generateCspNonce();
             initialContext.cspNonce = cspNonce;
-            return new Response(renderAppHtml(initialContext), {
+            return new Response(renderAppHtml({ ...initialContext, externalAssets: true }), {
               headers: {
                 'Content-Type': 'text/html; charset=utf-8',
                 'Content-Security-Policy': buildHtmlCsp(cspNonce),
@@ -3396,13 +3512,20 @@ export default {
   async scheduled(event, env, ctx) {
     ctx.waitUntil((async () => {
       if (env?.DB) await ensureSchema(env.DB);
-      await runScheduledScan(env, {
-        dueOnly: true,
-        notifyCallback: (ev) => sendNotifyEvent(env, ev),
-      });
-      await maybeRunScheduledR2Backup(env).catch((err) => {
-        console.error('[R2-BACKUP] Scheduled backup error:', err?.message || err);
-      });
+      const cronExpr = String(event?.cron || '').trim();
+      const runBackupOnly = cronExpr === '0 */6 * * *';
+      const runScanOnly = cronExpr === '*/2 * * * *';
+      if (!runBackupOnly) {
+        await runScheduledScan(env, {
+          dueOnly: true,
+          notifyCallback: (ev) => sendNotifyEvent(env, ev),
+        });
+      }
+      if (!runScanOnly) {
+        await maybeRunScheduledR2Backup(env).catch((err) => {
+          console.error('[R2-BACKUP] Scheduled backup error:', err?.message || err);
+        });
+      }
     })());
   },
 };

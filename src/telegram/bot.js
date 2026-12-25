@@ -1,7 +1,7 @@
 // src/telegram/bot.js
 
-import { createMagicLink } from './auth.js';
-import { renderBarChartPng, aggregateSeriesForPeriod } from '../cake/chart-png.js';
+import { createMagicLink, importSharedHmacKey } from './auth.js';
+import { renderBarChartPngFast, aggregateSeriesForPeriod } from '../cake/chart-png.js';
 import { generateCsvString, formatExportTimestampVn, formatExportDisplayTimeVn } from '../api/analytics.js';
 import { parseCsvImport } from '../cake/parser.js';
 import { getSetting, isBotUserBlocked, parseNotifyChatIds, parseWebhookHeaders, normalizeWebhookUrl, getInternalWebhookBindings, findInternalWebhookBinding, updateSourceWebhookStatus, insertWebhookLog } from '../db/queries.js';
@@ -10,6 +10,24 @@ import { decryptSecret, isEncryptedSecret } from '../auth/crypto.js';
 const TELEGRAM_API_BASE = 'https://api.telegram.org';
 const VN_TIMEZONE = 'Asia/Ho_Chi_Minh';
 const DEFAULT_MAGIC_LINK_TTL = 86400;
+const botTextEncoder = new TextEncoder();
+const botTextDecoder = new TextDecoder();
+const VN_DATETIME_FMT = new Intl.DateTimeFormat('vi-VN', {
+  timeZone: VN_TIMEZONE,
+  hour: '2-digit',
+  minute: '2-digit',
+  day: '2-digit',
+  month: '2-digit',
+  year: 'numeric',
+  hour12: false,
+});
+const RESERVED_WEBHOOK_HEADERS = new Set([
+  'content-type', 'content-length', 'host', 'origin', 'referer',
+  'x-cake-event-id', 'x-cake-timestamp', 'x-cake-signature',
+  'x-forwarded-for', 'x-real-ip', 'true-client-ip',
+]);
+const EDIT_CFG_ACTIONS = new Set(['edit_url', 'toggle', 'notify', 'interval_menu', 'interval', 'loc_menu', 'type', 'min', 'del_confirm', 'del']);
+const GROUP_EDIT_COMMANDS = new Set(['add', 'ten', 'link', 'loc', 'tansuat', 'baotin', 'xoa', 'import', 'empty', 'share', 'chiase', 'pause', 'resume', 'backfill']);
 
 export const TELEGRAM_BOT_COMMANDS = [
   { command: 'start', description: 'Khởi động & bảng điều khiển' },
@@ -55,6 +73,7 @@ export const DEFAULT_QUICK_MENU = [
   { id: 'import', label: '📤 Import CSV', callback_data: 'cmd:import_help', enabled: true },
   { id: 'help', label: '❓ Hướng dẫn lệnh', callback_data: 'cmd:help', enabled: false },
 ];
+const DEFAULT_QUICK_MENU_BY_ID = new Map(DEFAULT_QUICK_MENU.map((item) => [item.id, item]));
 
 export function normalizeMenuConfig(raw) {
   const disabledSet = new Set(
@@ -63,14 +82,13 @@ export function normalizeMenuConfig(raw) {
       : []
   );
 
-  const byId = new Map(DEFAULT_QUICK_MENU.map((item) => [item.id, item]));
   const seen = new Set();
   const quickMenu = [];
 
   if (Array.isArray(raw?.quick_menu)) {
     for (const item of raw.quick_menu) {
       const id = String(item?.id || '');
-      const base = byId.get(id);
+      const base = DEFAULT_QUICK_MENU_BY_ID.get(id);
       if (!base || seen.has(id)) continue;
       seen.add(id);
       quickMenu.push({
@@ -124,16 +142,7 @@ function formatDateTimeVN(input) {
     ? new Date(input < 1e12 ? input * 1000 : input)
     : new Date(input);
   if (Number.isNaN(date.getTime())) return escapeHtml(String(input));
-
-  return new Intl.DateTimeFormat('vi-VN', {
-    timeZone: VN_TIMEZONE,
-    hour: '2-digit',
-    minute: '2-digit',
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-    hour12: false,
-  }).format(date);
+  return VN_DATETIME_FMT.format(date);
 }
 
 function getVnPeriodStartSec(period) {
@@ -267,7 +276,10 @@ export async function answerCallbackQuery(env, callbackQueryId, text = '', showA
       ...(showAlert ? { show_alert: true } : {}),
     }),
   });
-  return res.json().catch(() => null);
+  return res.json().catch(() => {
+    try { res.body?.cancel?.(); } catch {}
+    return null;
+  });
 }
 
 async function deleteMessage(env, chatId, messageId) {
@@ -324,7 +336,7 @@ async function editMessageText(env, chatId, messageId, text, options = {}) {
     const triggerId = activeTriggerMsgByChat.get(String(chatId)) || null;
     restOptions.reply_markup = appendCloseButton(restOptions.reply_markup, triggerId);
   }
-  await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/editMessageText`, {
+  const res = await fetch(`${TELEGRAM_API_BASE}/bot${botToken}/editMessageText`, {
     method: 'POST',
     headers: { 'Content-Type': 'application/json' },
     body: JSON.stringify({
@@ -336,6 +348,7 @@ async function editMessageText(env, chatId, messageId, text, options = {}) {
       ...restOptions,
     }),
   });
+  try { await res.body?.cancel?.(); } catch {}
 }
 
 export async function sendTelegramPhoto(env, chatId, pngBytes, caption = '') {
@@ -504,9 +517,13 @@ export async function sendWebhookNotification(source, event, masterSecret = null
     }
   }
 
-  let rawHeaders = source?.webhook_headers;
-  if (isEncryptedSecret(rawHeaders) && masterSecret) {
-    rawHeaders = await decryptSecret(rawHeaders, masterSecret);
+  let parsedCustomHeaders = Array.isArray(opts?.parsedHeaders) ? opts.parsedHeaders : null;
+  if (!parsedCustomHeaders) {
+    let rawHeaders = source?.webhook_headers;
+    if (isEncryptedSecret(rawHeaders) && masterSecret) {
+      rawHeaders = await decryptSecret(rawHeaders, masterSecret);
+    }
+    parsedCustomHeaders = parseWebhookHeaders(rawHeaders);
   }
 
   const payloadObj = buildWebhookPayload(source, event);
@@ -527,25 +544,17 @@ export async function sendWebhookNotification(source, event, masterSecret = null
   };
   if (masterSecret) {
     try {
-      const enc = new TextEncoder();
-      const key = await crypto.subtle.importKey(
-        'raw',
-        enc.encode(String(masterSecret)),
-        { name: 'HMAC', hash: 'SHA-256' },
-        false,
-        ['sign']
-      );
-      const sigBuf = await crypto.subtle.sign('HMAC', key, enc.encode(`${timestampSec}.${eventId}.${body}`));
-      const sigHex = [...new Uint8Array(sigBuf)].map((x) => x.toString(16).padStart(2, '0')).join('');
+      const key = opts?.hmacKey || await importSharedHmacKey(String(masterSecret));
+      const sigBuf = await crypto.subtle.sign('HMAC', key, botTextEncoder.encode(`${timestampSec}.${eventId}.${body}`));
+      const sigBytes = new Uint8Array(sigBuf);
+      let sigHex = '';
+      for (let i = 0; i < sigBytes.length; i++) {
+        sigHex += sigBytes[i].toString(16).padStart(2, '0');
+      }
       headers['X-Cake-Signature'] = `v1=${sigHex}`;
     } catch {}
   }
-  const RESERVED_WEBHOOK_HEADERS = new Set([
-    'content-type', 'content-length', 'host', 'origin', 'referer',
-    'x-cake-event-id', 'x-cake-timestamp', 'x-cake-signature',
-    'x-forwarded-for', 'x-real-ip', 'true-client-ip',
-  ]);
-  for (const h of parseWebhookHeaders(rawHeaders)) {
+  for (const h of parsedCustomHeaders) {
     const kLower = String(h.key || '').trim().toLowerCase();
     if (!kLower || RESERVED_WEBHOOK_HEADERS.has(kLower) || kLower.startsWith('x-cake-') || kLower.startsWith('x-amz-')) continue;
     headers[h.key] = h.value;
@@ -566,6 +575,7 @@ export async function sendWebhookNotification(source, event, masterSecret = null
         ? await opts.env[bindingName].fetch(new Request(targetUrl, reqInit))
         : await fetch(targetUrl, reqInit);
       if (res.status >= 300 && res.status < 400) {
+        try { await res.body?.cancel?.(); } catch {}
         return {
           ok: false,
           status: res.status,
@@ -597,7 +607,7 @@ export async function sendWebhookNotification(source, event, masterSecret = null
           merged.set(c.subarray(0, take), off);
           off += take;
         }
-        previewText = new TextDecoder().decode(merged).slice(0, 200);
+        previewText = botTextDecoder.decode(merged).slice(0, 200);
       } else {
         previewText = (await res.text().catch(() => '')).slice(0, 200);
       }
@@ -632,7 +642,19 @@ async function dispatchWebhookForEvent(env, source, event) {
   const master = await resolveMasterSecret(env);
   const dispatchStart = Date.now();
   try {
+    const [internalBindings, hmacKey] = await Promise.all([
+      env?.DB ? getInternalWebhookBindings(env.DB, env) : Promise.resolve([]),
+      master ? importSharedHmacKey(String(master)).catch(() => null) : Promise.resolve(null),
+    ]);
+    let rawHeaders = source?.webhook_headers;
+    if (isEncryptedSecret(rawHeaders) && master) {
+      rawHeaders = await decryptSecret(rawHeaders, master);
+    }
+    const parsedHeaders = parseWebhookHeaders(rawHeaders);
+    const sendOpts = { env, internalBindings, parsedHeaders, hmacKey };
+
     let lastRes = null;
+    const logEntries = [];
     if (event.type === 'batch_summary' && Array.isArray(event.transactions) && event.transactions.length > 0) {
       // Send individual new_transaction events so webhook receivers handling single transactions never miss a batch
       for (const tx of event.transactions.slice(0, 15)) {
@@ -640,10 +662,10 @@ async function dispatchWebhookForEvent(env, source, event) {
           source,
           { type: 'new_transaction', source, groupInfo: event.groupInfo, transaction: tx },
           master,
-          { env }
+          sendOpts
         );
         if (env?.DB && source?.id && lastRes && !lastRes.skipped) {
-          await insertWebhookLog(env.DB, {
+          logEntries.push({
             sourceId: source.id,
             ok: Boolean(lastRes.ok),
             statusCode: lastRes.status,
@@ -653,13 +675,13 @@ async function dispatchWebhookForEvent(env, source, event) {
             url: source.webhook_url,
             responsePreview: lastRes.responsePreview,
             txCount: lastRes.ok ? 1 : 0,
-          }).catch(() => {});
+          });
         }
       }
     } else {
-      lastRes = await sendWebhookNotification(source, event, master, { env });
+      lastRes = await sendWebhookNotification(source, event, master, sendOpts);
       if (env?.DB && source?.id && lastRes && !lastRes.skipped) {
-        await insertWebhookLog(env.DB, {
+        logEntries.push({
           sourceId: source.id,
           ok: Boolean(lastRes.ok),
           statusCode: lastRes.status,
@@ -669,7 +691,7 @@ async function dispatchWebhookForEvent(env, source, event) {
           url: source.webhook_url,
           responsePreview: lastRes.responsePreview,
           txCount: lastRes.ok && event?.type === 'new_transaction' ? 1 : 0,
-        }).catch(() => {});
+        });
       }
     }
     if (env?.DB && source?.id && lastRes && !lastRes.skipped) {
@@ -682,7 +704,40 @@ async function dispatchWebhookForEvent(env, source, event) {
       const statusText = lastRes.ok
         ? `[Tự động] OK (HTTP ${lastRes.status}) · ${stamp}`
         : `[Tự động] Lỗi HTTP ${lastRes.status}${previewClean ? ' (' + previewClean + ')' : ''} · ${stamp}`;
-      await updateSourceWebhookStatus(env.DB, source.id, statusText).catch(() => {});
+      if (logEntries.length > 1 && typeof env.DB.batch === 'function') {
+        const safeUrl = String(source.webhook_url).split('?')[0].slice(0, 120);
+        const logStmt = env.DB.prepare(
+          `INSERT INTO scan_logs (source_id, log_type, status, new_tx_count, duration_ms, error_message, scanned_at)
+           VALUES (?, 'webhook', ?, ?, ?, ?, unixepoch())`
+        );
+        const stmts = logEntries.map((entry) => {
+          const evPart = entry.eventType ? ` · ${entry.eventType}` : '';
+          const pClean = String(entry.responsePreview || '').replace(/<[^>]+>/g, ' ').replace(/\s+/g, ' ').trim().slice(0, 120);
+          const parts = [`[Tự động${evPart}]`];
+          if (entry.statusCode != null) parts.push(`HTTP ${entry.statusCode}`);
+          else parts.push(entry.ok ? 'OK' : 'Lỗi');
+          if (safeUrl) parts.push(`→ ${safeUrl}`);
+          if (!entry.ok && pClean) parts.push(`(${pClean})`);
+          const detail = parts.join(' ').slice(0, 400);
+          return logStmt.bind(
+            Number(entry.sourceId),
+            entry.ok ? 'success' : 'error',
+            Number(entry.txCount || 0),
+            entry.durationMs != null ? Math.max(0, Math.trunc(Number(entry.durationMs))) : null,
+            detail
+          );
+        });
+        stmts.push(
+          env.DB.prepare(`UPDATE cake_sources SET last_webhook_status = ?, updated_at = unixepoch() WHERE id = ?`)
+            .bind(statusText, Number(source.id))
+        );
+        await env.DB.batch(stmts).catch(() => {});
+      } else {
+        for (const entry of logEntries) {
+          await insertWebhookLog(env.DB, entry).catch(() => {});
+        }
+        await updateSourceWebhookStatus(env.DB, source.id, statusText).catch(() => {});
+      }
     }
     return lastRes;
   } catch (err) {
@@ -756,40 +811,63 @@ export async function sendNotifyEvent(env, event) {
     return;
   }
 
+  let preRenderedInitial = null;
+  let preRenderedBatch = null;
+  let preRenderedTx = null;
+  if (type === 'initial_summary') {
+    const name = escapeHtml(source.alias_name || groupInfo?.group_name || 'Quỹ Cake');
+    const bal = formatVND(groupInfo?.balance ?? source.balance ?? 0);
+    preRenderedInitial = `✅ <b>Đã đồng bộ lần đầu quỹ ${name}</b>\n📦 Đã lưu <b>${event.totalSaved}</b> giao dịch lịch sử.\n💰 Số dư hiện tại: <code>${escapeHtml(bal)}</code>`;
+  } else if (type === 'batch_summary') {
+    const name = escapeHtml(source.alias_name || groupInfo?.group_name || 'Quỹ Cake');
+    const lines = [`🏦 <b>${name}: ${event.transactions.length} giao dịch mới</b>`, ''];
+    for (const tx of event.transactions.slice(0, 10)) {
+      const sign = tx.txType === 'income' ? '🟢 +' : '🔴 -';
+      lines.push(`${sign}<b>${escapeHtml(formatVND(tx.amount))}</b> — ${escapeHtml(tx.description || tx.title)} (${escapeHtml(tx.txTimeStr)})`);
+    }
+    if (event.transactions.length > 10) {
+      lines.push(`... và ${event.transactions.length - 10} giao dịch khác.`);
+    }
+    if (groupInfo?.balance !== undefined) {
+      lines.push(`\n💰 <b>Số dư hiện tại:</b> <code>${escapeHtml(formatVND(groupInfo.balance))}</code>`);
+    }
+    preRenderedBatch = lines.join('\n');
+  } else if (type === 'new_transaction') {
+    let enrichedTx = event.transaction;
+    const existingId = Number(enrichedTx?.id || 0);
+    const txHash = enrichedTx?.txHash || enrichedTx?.tx_hash;
+    if ((!Number.isInteger(existingId) || existingId <= 0) && env?.DB && source?.id && txHash) {
+      try {
+        const row = await env.DB
+          .prepare('SELECT id, note FROM transactions WHERE source_id = ? AND tx_hash = ? LIMIT 1')
+          .bind(Number(source.id), String(txHash))
+          .first();
+        if (row?.id) {
+          enrichedTx = { ...enrichedTx, id: row.id, note: enrichedTx?.note ?? row.note };
+        }
+      } catch {}
+    }
+    preRenderedTx = formatTransactionAlertMessage(source, enrichedTx, groupInfo);
+  }
+
   for (const chatId of targets) {
     try {
       if (env?.DB && (await isBotUserBlocked(env.DB, String(chatId)))) continue;
 
-      if (type === 'initial_summary') {
-        const name = escapeHtml(source.alias_name || groupInfo?.group_name || 'Quỹ Cake');
-        const bal = formatVND(groupInfo?.balance ?? source.balance ?? 0);
-        await sendMessage(
-          env,
-          chatId,
-          `✅ <b>Đã đồng bộ lần đầu quỹ ${name}</b>\n📦 Đã lưu <b>${event.totalSaved}</b> giao dịch lịch sử.\n💰 Số dư hiện tại: <code>${escapeHtml(bal)}</code>`
-        );
+      if (preRenderedInitial !== null) {
+        await sendMessage(env, chatId, preRenderedInitial);
         continue;
       }
 
-      if (type === 'batch_summary') {
-        const name = escapeHtml(source.alias_name || groupInfo?.group_name || 'Quỹ Cake');
-        const lines = [`🏦 <b>${name}: ${event.transactions.length} giao dịch mới</b>`, ''];
-        for (const tx of event.transactions.slice(0, 10)) {
-          const sign = tx.txType === 'income' ? '🟢 +' : '🔴 -';
-          lines.push(`${sign}<b>${escapeHtml(formatVND(tx.amount))}</b> — ${escapeHtml(tx.description || tx.title)} (${escapeHtml(tx.txTimeStr)})`);
-        }
-        if (event.transactions.length > 10) {
-          lines.push(`... và ${event.transactions.length - 10} giao dịch khác.`);
-        }
-        if (groupInfo?.balance !== undefined) {
-          lines.push(`\n💰 <b>Số dư hiện tại:</b> <code>${escapeHtml(formatVND(groupInfo.balance))}</code>`);
-        }
-        await sendMessage(env, chatId, lines.join('\n'));
+      if (preRenderedBatch !== null) {
+        await sendMessage(env, chatId, preRenderedBatch);
         continue;
       }
 
-      if (type === 'new_transaction') {
-        await sendTransactionAlert(env, chatId, source, event.transaction, groupInfo);
+      if (preRenderedTx !== null) {
+        await sendMessage(env, chatId, preRenderedTx.text, {
+          reply_markup: preRenderedTx.reply_markup,
+        });
       }
     } catch (teleErr) {
       console.error(`Telegram notify error for chat ${chatId}:`, teleErr?.message || teleErr);
@@ -997,7 +1075,6 @@ async function handleMenu(env, chatId, deps = {}, fromUserId = null, editMessage
   const menuConfig = typeof deps.getTelegramMenuConfig === 'function'
     ? await deps.getTelegramMenuConfig(env)
     : normalizeMenuConfig(null);
-  try { await registerBotCommands(env, menuConfig); } catch {}
 
   const idLine = fromUserId ? `\n🆔 Telegram User ID của bạn: <code>${escapeHtml(String(fromUserId))}</code>` : '';
   const text = [
@@ -1065,11 +1142,35 @@ async function handleHelpCommand(env, chatId, isAdmin = false, appName = 'CAKE �
   });
 }
 
+const GROUP_ADMIN_CACHE_LIMIT = 256;
+const GROUP_ADMIN_CACHE_TTL_MS = 60_000;
+const groupAdminCacheByDb = new WeakMap();
+const fallbackGroupAdminCache = new Map();
+
+function getGroupAdminCache(env) {
+  const db = env?.DB;
+  if (db && typeof db === 'object') {
+    let cache = groupAdminCacheByDb.get(db);
+    if (!cache) {
+      cache = new Map();
+      groupAdminCacheByDb.set(db, cache);
+    }
+    return cache;
+  }
+  return fallbackGroupAdminCache;
+}
 
 export async function isTelegramGroupAdmin(env, chatId, userId) {
   if (!chatId || !userId) return false;
   const botToken = await getTelegramBotToken(env);
   if (!botToken) return false;
+  const cache = getGroupAdminCache(env);
+  const cacheKey = `${botToken}:${chatId}:${userId}`;
+  const now = Date.now();
+  const cached = cache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    return cached.value;
+  }
   try {
     const res = await fetch(
       `${TELEGRAM_API_BASE}/bot${botToken}/getChatMember?chat_id=${encodeURIComponent(String(chatId))}&user_id=${encodeURIComponent(String(userId))}`
@@ -1078,7 +1179,13 @@ export async function isTelegramGroupAdmin(env, chatId, userId) {
     if (!res.ok || !data?.ok || !data?.result) return false;
     if (data.result.user?.is_bot) return false;
     const status = String(data.result.status || '').toLowerCase();
-    return status === 'creator' || status === 'administrator';
+    const isAdmin = status === 'creator' || status === 'administrator';
+    if (cache.size >= GROUP_ADMIN_CACHE_LIMIT) {
+      const oldest = cache.keys().next().value;
+      if (oldest !== undefined) cache.delete(oldest);
+    }
+    cache.set(cacheKey, { value: isAdmin, expiresAt: now + GROUP_ADMIN_CACHE_TTL_MS });
+    return isAdmin;
   } catch {
     return false;
   }
@@ -1295,6 +1402,10 @@ async function handlePeriodReport(env, chatId, rawArg, deps, opts = {}) {
   await sendMessage(env, chatId, text);
 }
 
+const CHART_PNG_CACHE_LIMIT = 16;
+const CHART_PNG_CACHE_TTL_MS = 120_000;
+const chartPngCache = new Map();
+
 async function handleChartCommand(env, chatId, rawArg, deps, opts = {}) {
   const { period, sourceId } = parseExportArgs(rawArg, 'month');
   const startTs = getVnPeriodStartSec(period);
@@ -1325,10 +1436,33 @@ async function handleChartCommand(env, chatId, rawArg, deps, opts = {}) {
     }
   }
   const chartSeries = aggregateSeriesForPeriod(series, period);
-  const totalIn = chartSeries.reduce((sum, item) => sum + Number(item.income || 0), 0);
-  const totalOut = chartSeries.reduce((sum, item) => sum + Number(item.expense || 0), 0);
+  let totalIn = 0;
+  let totalOut = 0;
+  let seriesKey = '';
+  for (let i = 0; i < chartSeries.length; i++) {
+    const item = chartSeries[i];
+    const inc = Number(item.income || 0);
+    const exp = Number(item.expense || 0);
+    totalIn += inc;
+    totalOut += exp;
+    seriesKey += `${item.date || item.label}:${inc}:${exp};`;
+  }
   const groupUnit = (period === 'year' || period === 'all') ? 'theo tháng' : 'theo ngày';
-  const png = renderBarChartPng(chartSeries, `CAKE THU CHI ${titlePeriod}${fundTitle}`);
+  const chartTitle = `CAKE THU CHI ${titlePeriod}${fundTitle}`;
+  const cacheKey = `${chatId}|${period}|${sourceId || 'all'}|${chartTitle}|${seriesKey}`;
+  const now = Date.now();
+  let png = null;
+  const cached = chartPngCache.get(cacheKey);
+  if (cached && cached.expiresAt > now) {
+    png = cached.png;
+  } else {
+    png = await renderBarChartPngFast(chartSeries, chartTitle);
+    if (chartPngCache.size >= CHART_PNG_CACHE_LIMIT) {
+      const oldest = chartPngCache.keys().next().value;
+      if (oldest !== undefined) chartPngCache.delete(oldest);
+    }
+    chartPngCache.set(cacheKey, { png, expiresAt: now + CHART_PNG_CACHE_TTL_MS });
+  }
   const caption = [
     `📊 <b>Biểu đồ Thu vs Chi (${captionLabel} — ${fundCaption})</b>`,
     `• Gom nhóm: ${groupUnit} (${chartSeries.length} mốc)`,
@@ -1720,7 +1854,7 @@ async function handleDocumentImport(env, message, deps) {
     const rawSid = capMatch[1];
     const sid = isNumericRef(rawSid) ? Number(rawSid) : rawSid.toLowerCase();
     try {
-      const res = await deps.importCsvToSource(env, { chatId: String(chatId), isAdmin, sourceId: sid, csvText, byId: false });
+      const res = await deps.importCsvToSource(env, { chatId: String(chatId), isAdmin, sourceId: sid, csvText, parsedItems, byId: false });
       await sendMessage(
         env,
         chatId,
@@ -1741,7 +1875,7 @@ async function handleDocumentImport(env, message, deps) {
   }
   if (sources.length === 1) {
     const sid = sources[0].id;
-    const res = await deps.importCsvToSource(env, { chatId: String(chatId), isAdmin, sourceId: sid, csvText, byId: true });
+    const res = await deps.importCsvToSource(env, { chatId: String(chatId), isAdmin, sourceId: sid, csvText, parsedItems, byId: true });
     await sendMessage(
       env,
       chatId,
@@ -2378,9 +2512,9 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
               if (typeof deps.clearPendingInput === 'function') {
                 await deps.clearPendingInput(env, String(chatId)).catch(() => {});
               }
-              const refreshed = await deps.getTransactionForChat(env, txId, String(chatId), isAdmin);
-              if (refreshed?.tx && alertMsgId > 0) {
-                const rendered = formatTransactionAlertMessage(refreshed.source, refreshed.tx, null);
+              if (alertMsgId > 0) {
+                const updatedTx = { ...found.tx, note: '' };
+                const rendered = formatTransactionAlertMessage(found.source, updatedTx, null);
                 await editMessageText(env, chatId, alertMsgId, rendered.text, {
                   reply_markup: rendered.reply_markup,
                 });
@@ -2761,8 +2895,7 @@ export async function handleTelegramWebhook(request, env, ctx, deps = {}) {
           const [, action, idStr, val] = data.split(':');
           const lookupOpts = buildLookupOpts(idStr, true);
           const id = isNumericRef(idStr) ? Number(idStr) : idStr;
-          const editCfgActions = new Set(['edit_url', 'toggle', 'notify', 'interval_menu', 'interval', 'loc_menu', 'type', 'min', 'del_confirm', 'del']);
-          if (editCfgActions.has(action)) {
+          if (EDIT_CFG_ACTIONS.has(action)) {
             const grpCheck = await canEditGroupChat(env, cq.message?.chat, cq.from, deps);
             if (!grpCheck.allowed) {
               await answerCallbackQuery(env, cq.id, '🔒 Chỉ Chủ nhóm hoặc Quản trị viên nhóm mới có quyền chỉnh sửa.', true);
@@ -2968,10 +3101,7 @@ Toàn bộ lịch sử giao dịch của quỹ này sẽ bị xóa.`, {
           } else if (pendingInput.type === 'search_tx') {
             await handleSearchCommand(env, chatId, trimmedText, deps);
           } else if (pendingInput.type === 'share_alias' && pendingInput.shareId) {
-            const grpCheck = await canEditGroupChat(env, message.chat, message.from, deps);
-            if (!grpCheck.allowed) {
-              await sendMessage(env, chatId, '🔒 Chỉ <b>Chủ nhóm (Owner)</b> hoặc <b>Quản trị viên nhóm</b> mới có quyền chỉnh sửa alias của nhóm.');
-            } else if (typeof deps.updateShareLinkAlias === 'function') {
+            if (typeof deps.updateShareLinkAlias === 'function') {
               const fromId = message.from?.id ? String(message.from.id) : String(chatId);
               const isAdmin = typeof deps.isTelegramAdmin === 'function' ? await deps.isTelegramAdmin(env, fromId) : false;
               try {
@@ -3025,10 +3155,7 @@ Toàn bộ lịch sử giao dịch của quỹ này sẽ bị xóa.`, {
               }
             }
           } else if (pendingInput.type === 'tx_note' && pendingInput.txId) {
-            const grpCheck = await canEditGroupChat(env, message.chat, message.from, deps);
-            if (!grpCheck.allowed) {
-              await sendMessage(env, chatId, '🔒 Chỉ <b>Chủ nhóm (Owner)</b> hoặc <b>Quản trị viên nhóm</b> mới có quyền chỉnh sửa ghi chú giao dịch của nhóm.');
-            } else if (typeof deps.updateTransactionNote === 'function') {
+            if (typeof deps.updateTransactionNote === 'function') {
               const isAdmin = typeof deps.isTelegramAdmin === 'function'
                 ? await deps.isTelegramAdmin(env, message.from?.id ? String(message.from.id) : String(chatId))
                 : false;
@@ -3042,11 +3169,9 @@ Toàn bộ lịch sử giao dịch của quỹ này sẽ bị xóa.`, {
                 if (pendingInput.promptMessageId) {
                   await deleteMessage(env, chatId, pendingInput.promptMessageId).catch(() => {});
                 }
-                const refreshed = typeof deps.getTransactionForChat === 'function'
-                  ? await deps.getTransactionForChat(env, pendingInput.txId, String(chatId), isAdmin)
-                  : null;
-                if (refreshed?.tx && pendingInput.alertMessageId) {
-                  const rendered = formatTransactionAlertMessage(refreshed.source, refreshed.tx, null);
+                if (pendingInput.alertMessageId && checkTx.source) {
+                  const updatedTx = { ...checkTx.tx, note: trimmedText };
+                  const rendered = formatTransactionAlertMessage(checkTx.source, updatedTx, null);
                   await editMessageText(env, chatId, pendingInput.alertMessageId, rendered.text, {
                     reply_markup: rendered.reply_markup,
                   });
@@ -3118,8 +3243,7 @@ Toàn bộ lịch sử giao dịch của quỹ này sẽ bị xóa.`, {
         return;
       }
 
-      const groupEditCommands = new Set(['add', 'ten', 'link', 'loc', 'tansuat', 'baotin', 'xoa', 'import', 'empty', 'share', 'chiase', 'pause', 'resume', 'backfill']);
-      if (groupEditCommands.has(parsed.command)) {
+      if (GROUP_EDIT_COMMANDS.has(parsed.command)) {
         const grpCheck = await canEditGroupChat(env, message.chat, message.from, deps);
         if (!grpCheck.allowed) {
           await sendMessage(env, chatId, '🔒 Chỉ <b>Chủ nhóm (Owner)</b> hoặc <b>Quản trị viên nhóm</b> mới có quyền chỉnh sửa cấu hình quỹ của nhóm.');
@@ -3275,11 +3399,9 @@ Toàn bộ lịch sử giao dịch của quỹ này sẽ bị xóa.`, {
             if (pendingInput.promptMessageId) {
               await deleteMessage(env, chatId, pendingInput.promptMessageId).catch(() => {});
             }
-            const refreshed = typeof deps.getTransactionForChat === 'function'
-              ? await deps.getTransactionForChat(env, pendingInput.txId, String(chatId), isAdmin)
-              : null;
-            if (refreshed?.tx && pendingInput.alertMessageId) {
-              const rendered = formatTransactionAlertMessage(refreshed.source, refreshed.tx, null);
+            if (pendingInput.alertMessageId && ownedTx.source) {
+              const updatedTx = { ...ownedTx.tx, note: '' };
+              const rendered = formatTransactionAlertMessage(ownedTx.source, updatedTx, null);
               await editMessageText(env, chatId, pendingInput.alertMessageId, rendered.text, {
                 reply_markup: rendered.reply_markup,
               });

@@ -113,7 +113,7 @@ export function parseCakeTime(timeStr) {
 
   const pad = (n) => String(n).padStart(2, '0');
   const iso = `${year}-${pad(month)}-${pad(day)}T${pad(hour)}:${pad(minute)}:${pad(second)}+07:00`;
-  const timestamp = Date.parse(iso);
+  const timestamp = utcCheck.getTime() - 7 * 3600 * 1000;
 
   if (Number.isNaN(timestamp)) {
     throw new Error(`Không thể tính timestamp từ: "${iso}"`);
@@ -126,14 +126,14 @@ export function parseCakeTime(timeStr) {
   };
 }
 
-function stableSerialize(value) {
-  if (value === null || value === undefined) return '';
+function stableSerialize(value, depth = 0) {
+  if (depth > 8 || value === null || value === undefined) return '';
   if (typeof value !== 'object') return String(value).trim().replace(/\s+/g, ' ');
   if (Array.isArray(value)) {
-    return `[${value.map(stableSerialize).join(',')}]`;
+    return `[${value.map((v) => stableSerialize(v, depth + 1)).join(',')}]`;
   }
   const keys = Object.keys(value).sort();
-  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(value[k])}`).join(',')}}`;
+  return `{${keys.map((k) => `${JSON.stringify(k)}:${stableSerialize(value[k], depth + 1)}`).join(',')}}`;
 }
 
 /**
@@ -151,8 +151,10 @@ function normalizeTimeForHash(rawTime) {
   return s;
 }
 
-export async function computeTxHash(encodedId, tx) {
-  const payload = [
+const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+
+export function buildCanonicalTxKey(encodedId, tx) {
+  return [
     encodedId,
     normalizeTimeForHash(tx?.time),
     String(Number(tx?.amount ?? 0)),
@@ -160,11 +162,16 @@ export async function computeTxHash(encodedId, tx) {
     String(tx?.description ?? '').trim().replace(/\s+/g, ' '),
     stableSerialize(tx?.detail),
   ].join('|');
+}
 
+export async function computeTxHash(encodedId, tx) {
+  const payload = buildCanonicalTxKey(encodedId, tx);
   const bytes = textEncoder.encode(payload);
   const digest = await crypto.subtle.digest('SHA-256', bytes);
-  const hashArray = Array.from(new Uint8Array(digest));
-  return hashArray.map((b) => b.toString(16).padStart(2, '0')).join('');
+  const view = new Uint8Array(digest);
+  let hex = '';
+  for (let i = 0; i < view.length; i++) hex += HEX_LUT[view[i]];
+  return hex;
 }
 
 /**
@@ -583,56 +590,73 @@ export function parseFlexibleTime(input) {
   throw new Error(`Không nhận diện được định dạng thời gian: "${raw}"`);
 }
 
-function splitCsvLines(text) {
+function splitCsvLines(text, maxRows = 5000) {
   const rows = [];
   let row = [];
   let cell = '';
+  let cellStart = -1;
   let inQuotes = false;
-  const clean = String(text || '').replace(/^\uFEFF/, '');
+  const clean = String(text || '');
+  let i = clean.charCodeAt(0) === 0xfeff ? 1 : 0;
+  const rowLimit = Math.max(2, Math.trunc(Number(maxRows) || 5000) + 1);
 
-  for (let i = 0; i < clean.length; i++) {
-    const ch = clean[i];
-    const next = clean[i + 1];
+  const flushCell = (endIdx) => {
+    const val = cellStart !== -1 ? cell + clean.slice(cellStart, endIdx) : cell;
+    row.push(val.trim());
+    cell = '';
+    cellStart = -1;
+  };
+
+  for (; i < clean.length; i++) {
+    const ch = clean.charCodeAt(i);
     if (inQuotes) {
-      if (ch === '"' && next === '"') {
-        cell += '"';
-        i++;
-      } else if (ch === '"') {
-        inQuotes = false;
-      } else {
-        cell += ch;
+      if (ch === 34) { // '"'
+        if (cellStart !== -1) {
+          cell += clean.slice(cellStart, i);
+          cellStart = -1;
+        }
+        if (clean.charCodeAt(i + 1) === 34) {
+          cell += '"';
+          i++;
+        } else {
+          inQuotes = false;
+        }
+      } else if (cellStart === -1) {
+        cellStart = i;
       }
-    } else {
-      if (ch === '"') {
-        inQuotes = true;
-      } else if (ch === ',') {
-        row.push(cell.trim());
-        cell = '';
-      } else if (ch === '\r' && next === '\n') {
-        row.push(cell.trim());
-        rows.push(row);
-        row = [];
-        cell = '';
-        i++;
-      } else if (ch === '\n' || ch === '\r') {
-        row.push(cell.trim());
-        rows.push(row);
-        row = [];
-        cell = '';
-      } else {
-        cell += ch;
+    } else if (ch === 34) { // '"'
+      if (cellStart !== -1) {
+        cell += clean.slice(cellStart, i);
+        cellStart = -1;
       }
+      inQuotes = true;
+    } else if (ch === 44) { // ','
+      flushCell(i);
+    } else if (ch === 13 || ch === 10) { // '\r' or '\n'
+      flushCell(i);
+      if (ch === 13 && clean.charCodeAt(i + 1) === 10) i++;
+      if (row.some((c) => c !== '')) {
+        rows.push(row);
+        if (rows.length >= rowLimit) {
+          row = [];
+          break;
+        }
+      }
+      row = [];
+    } else if (cellStart === -1) {
+      cellStart = i;
     }
   }
-  if (cell.length > 0 || row.length > 0) {
-    row.push(cell.trim());
-    rows.push(row);
+  if (rows.length < rowLimit && (cellStart !== -1 || cell.length > 0 || row.length > 0)) {
+    flushCell(clean.length);
+    if (row.some((c) => c !== '')) rows.push(row);
   }
-  return rows.filter((r) => r.some((c) => c !== ''));
+  return rows;
 }
 
 export function parseCsvImport(csvText, { maxRows = 500 } = {}) {
-  const rows = splitCsvLines(csvText);
+  const cap = Math.max(1, Math.min(5000, Math.trunc(Number(maxRows) || 500)));
+  const rows = splitCsvLines(csvText, cap + 64);
   if (rows.length < 2) {
     throw new Error('File CSV cần có ít nhất 1 dòng tiêu đề và 1 dòng dữ liệu.');
   }
@@ -652,7 +676,6 @@ export function parseCsvImport(csvText, { maxRows = 500 } = {}) {
   }
 
   const items = [];
-  const cap = Math.max(1, Math.min(5000, Math.trunc(Number(maxRows) || 500)));
   for (let i = 1; i < rows.length; i++) {
     if (items.length >= cap) break;
     const r = rows[i];

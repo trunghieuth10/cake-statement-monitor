@@ -2,7 +2,7 @@
 // Full D1 Backup & Restore with optional AES-256-GCM + PBKDF2-SHA256 password encryption (Web Crypto API)
 
 import { clearHotSettingsCache, normalizeWebhookUrl } from './queries.js';
-import { computeTxHash } from '../cake/parser.js';
+import { computeTxHash, buildCanonicalTxKey } from '../cake/parser.js';
 import { encryptSecret, decryptSecret, isEncryptedSecret } from '../auth/crypto.js';
 
 const ENCRYPTED_SETTING_KEYS = new Set(['telegram_bot_token', 'telegram_webhook_secret']);
@@ -22,21 +22,32 @@ const BACKUP_FORMAT = 'cake-monitor-backup';
 const BACKUP_VERSION = 2;
 const PBKDF2_ITERATIONS = 100000;
 const MIN_PBKDF2_ITERATIONS = 100000;
-const MAX_PBKDF2_ITERATIONS = 600000;
+const MAX_PBKDF2_ITERATIONS = 100000;
 const MAX_RESTORE_TOTAL_ROWS = 50000;
+const HASH_CHUNK_SIZE = 50;
 
 const textEncoder = new TextEncoder();
 const textDecoder = new TextDecoder();
 
 function bytesToBase64(bytes) {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
-  let bin = '';
-  for (let i = 0; i < arr.length; i++) bin += String.fromCharCode(arr[i]);
-  return btoa(bin);
+  if (typeof Buffer !== 'undefined') {
+    return Buffer.from(arr.buffer, arr.byteOffset, arr.byteLength).toString('base64');
+  }
+  const chunks = [];
+  for (let i = 0; i < arr.length; i += 8192) {
+    chunks.push(String.fromCharCode.apply(null, arr.subarray(i, i + 8192)));
+  }
+  return btoa(chunks.join(''));
 }
 
 function base64ToBytes(b64) {
-  const bin = atob(String(b64 || ''));
+  const str = String(b64 || '');
+  if (typeof Buffer !== 'undefined') {
+    const buf = Buffer.from(str, 'base64');
+    return new Uint8Array(buf.buffer, buf.byteOffset, buf.byteLength);
+  }
+  const bin = atob(str);
   const arr = new Uint8Array(bin.length);
   for (let i = 0; i < bin.length; i++) arr[i] = bin.charCodeAt(i);
   return arr;
@@ -152,16 +163,16 @@ async function selectAllRows(db, table) {
 
 async function tryDecryptWithKeys(value, candidateKeys = []) {
   const raw = String(value ?? '');
-  if (!raw || !isEncryptedSecret(raw)) return { ok: true, value: raw };
+  if (!raw || !isEncryptedSecret(raw)) return { ok: true, value: raw, usedKey: '' };
   const tried = new Set();
   for (const key of candidateKeys) {
     const k = String(key || '').trim();
     if (!k || tried.has(k)) continue;
     tried.add(k);
     const dec = await decryptSecret(raw, k);
-    if (dec) return { ok: true, value: dec };
+    if (dec) return { ok: true, value: dec, usedKey: k };
   }
-  return { ok: false, value: raw };
+  return { ok: false, value: raw, usedKey: '' };
 }
 
 export async function createFullBackup(db, password = '', options = {}) {
@@ -191,26 +202,28 @@ export async function createFullBackup(db, password = '', options = {}) {
   const decryptKeys = [masterSecret, storedAuthSecret].filter(Boolean);
 
   // Only unwrap at-rest secret ciphertexts when the backup envelope itself is password-encrypted
-  const filteredAppSettings = [];
-  for (const r of appSettings) {
-    if (r?.key === 'admin_initial_password_once') continue;
-    if (hasPassword && ENCRYPTED_SETTING_KEYS.has(r?.key) && r?.value && isEncryptedSecret(r.value)) {
-      const dec = await tryDecryptWithKeys(r.value, decryptKeys);
-      filteredAppSettings.push(dec.ok ? { ...r, value: dec.value } : r);
-    } else {
-      filteredAppSettings.push(r);
-    }
-  }
-
-  const portableCakeSources = [];
-  for (const r of cakeSources) {
-    if (hasPassword && r?.webhook_headers && isEncryptedSecret(r.webhook_headers)) {
-      const dec = await tryDecryptWithKeys(r.webhook_headers, decryptKeys);
-      portableCakeSources.push(dec.ok ? { ...r, webhook_headers: dec.value } : r);
-    } else {
-      portableCakeSources.push(r);
-    }
-  }
+  const [filteredAppSettings, portableCakeSources] = await Promise.all([
+    Promise.all(
+      appSettings
+        .filter((r) => r?.key !== 'admin_initial_password_once')
+        .map(async (r) => {
+          if (hasPassword && ENCRYPTED_SETTING_KEYS.has(r?.key) && r?.value && isEncryptedSecret(r.value)) {
+            const dec = await tryDecryptWithKeys(r.value, decryptKeys);
+            return dec.ok ? { ...r, value: dec.value } : r;
+          }
+          return r;
+        })
+    ),
+    Promise.all(
+      cakeSources.map(async (r) => {
+        if (hasPassword && r?.webhook_headers && isEncryptedSecret(r.webhook_headers)) {
+          const dec = await tryDecryptWithKeys(r.webhook_headers, decryptKeys);
+          return dec.ok ? { ...r, webhook_headers: dec.value } : r;
+        }
+        return r;
+      })
+    ),
+  ]);
 
   const data = {
     app_settings: filteredAppSettings,
@@ -287,29 +300,39 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
   const nowSec = Math.floor(Date.now() / 1000);
 
   // 1. app_settings (filter invalid/transient keys & re-encrypt Telegram secrets to target server masterSecret)
-  const settingStmts = [];
-  for (const r of appSettings) {
+  const validSettings = appSettings.filter((r) => {
     const keyName = String(r?.key || '').trim();
-    if (!keyName || keyName.length > 96 || !/^[a-z0-9_.:-]+$/i.test(keyName)) continue;
-    if (BLOCKED_RESTORE_SETTING_PREFIXES.some((p) => keyName.startsWith(p))) continue;
-    let val = String(r.value ?? '');
-    if (ENCRYPTED_SETTING_KEYS.has(keyName) && val && targetMasterSecret) {
-      if (isEncryptedSecret(val)) {
-        const dec = await tryDecryptWithKeys(val, decryptKeys);
-        if (dec.ok) {
-          val = await encryptSecret(dec.value, targetMasterSecret);
+    if (!keyName || keyName.length > 96 || !/^[a-z0-9_.:-]+$/i.test(keyName)) return false;
+    if (BLOCKED_RESTORE_SETTING_PREFIXES.some((p) => keyName.startsWith(p))) return false;
+    return true;
+  });
+  const settingValues = await Promise.all(
+    validSettings.map(async (r) => {
+      const keyName = String(r.key).trim();
+      let val = String(r.value ?? '');
+      if (ENCRYPTED_SETTING_KEYS.has(keyName) && val && targetMasterSecret) {
+        if (isEncryptedSecret(val)) {
+          const dec = await tryDecryptWithKeys(val, decryptKeys);
+          if (dec.ok) {
+            if (dec.usedKey !== targetMasterSecret) {
+              val = await encryptSecret(dec.value, targetMasterSecret);
+            }
+          } else {
+            undecryptableSecrets += 1;
+          }
         } else {
-          undecryptableSecrets += 1;
+          val = await encryptSecret(val, targetMasterSecret);
         }
-      } else {
-        val = await encryptSecret(val, targetMasterSecret);
       }
-    }
-    settingStmts.push(
-      db.prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`)
-        .bind(keyName, val, Number.isFinite(Number(r.updated_at)) ? Number(r.updated_at) : nowSec)
-    );
-  }
+      return {
+        keyName,
+        val,
+        updatedAt: Number.isFinite(Number(r.updated_at)) ? Number(r.updated_at) : nowSec,
+      };
+    })
+  );
+  const settingStmt = db.prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES (?, ?, ?)`);
+  const settingStmts = settingValues.map((s) => settingStmt.bind(s.keyName, s.val, s.updatedAt));
   if (!hasBackupAuthSecret && currentAuthSecretRow?.value) {
     settingStmts.push(
       db.prepare(`INSERT OR REPLACE INTO app_settings (key, value, updated_at) VALUES ('auth_secret', ?, unixepoch())`)
@@ -320,7 +343,7 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
   // 2. cake_sources (assign compact job_no per chat_id if missing; validate webhook_url against SSRF)
   const usedByChat = new Map();
   const encodedIdBySourceId = new Map();
-  const sourceStmts = [];
+  const validSources = [];
   let rejectedWebhooks = 0;
   for (const r of cakeSources) {
     if (!r?.encoded_id || !r?.chat_id) continue;
@@ -336,29 +359,35 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
     encodedIdBySourceId.set(Number(r.id), String(r.encoded_id));
     let safeWebhookUrl = null;
     if (r.webhook_url) {
-      const checked = normalizeWebhookUrl(String(r.webhook_url));
-      if (checked.valid && checked.url) {
-        safeWebhookUrl = checked.url;
-      } else {
+      try {
+        safeWebhookUrl = normalizeWebhookUrl(String(r.webhook_url));
+      } catch {
         rejectedWebhooks += 1;
       }
     }
-    let webhookHeadersVal = r.webhook_headers ?? null;
-    if (webhookHeadersVal && targetMasterSecret) {
-      if (isEncryptedSecret(webhookHeadersVal)) {
-        const dec = await tryDecryptWithKeys(webhookHeadersVal, decryptKeys);
-        if (dec.ok) {
-          webhookHeadersVal = await encryptSecret(dec.value, targetMasterSecret);
+    validSources.push({ r, cid, jobNo, safeWebhookUrl });
+  }
+  const sourceHeaderVals = await Promise.all(
+    validSources.map(async ({ r }) => {
+      let webhookHeadersVal = r.webhook_headers ?? null;
+      if (webhookHeadersVal && targetMasterSecret) {
+        if (isEncryptedSecret(webhookHeadersVal)) {
+          const dec = await tryDecryptWithKeys(webhookHeadersVal, decryptKeys);
+          if (dec.ok) {
+            if (dec.usedKey !== targetMasterSecret) {
+              webhookHeadersVal = await encryptSecret(dec.value, targetMasterSecret);
+            }
+          } else {
+            undecryptableSecrets += 1;
+          }
         } else {
-          undecryptableSecrets += 1;
+          webhookHeadersVal = await encryptSecret(String(webhookHeadersVal), targetMasterSecret);
         }
-      } else {
-        webhookHeadersVal = await encryptSecret(String(webhookHeadersVal), targetMasterSecret);
       }
-    }
-
-    sourceStmts.push(
-      db.prepare(`
+      return webhookHeadersVal;
+    })
+  );
+  const sourceStmt = db.prepare(`
         INSERT INTO cake_sources (
           id, job_no, code, chat_id, chat_type, chat_title, encoded_id, source_url, alias_name,
           owner_name, account_id, balance, total_income, total_expense,
@@ -367,63 +396,63 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
           last_scan_at, last_error, consecutive_errors, webhook_url, webhook_headers,
           last_webhook_status, created_at, updated_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
-        Number(r.id),
-        jobNo,
-        r.code ?? null,
-        cid,
-        String(r.chat_type || 'private'),
-        r.chat_title ?? null,
-        String(r.encoded_id),
-        String(r.source_url || `https://statement.cake.vn/view?encoded_id=${r.encoded_id}`),
-        r.alias_name ?? null,
-        r.owner_name ?? null,
-        r.account_id ?? null,
-        Number.isFinite(Number(r.balance)) ? Number(r.balance) : 0,
-        Number.isFinite(Number(r.total_income)) ? Number(r.total_income) : 0,
-        Number.isFinite(Number(r.total_expense)) ? Number(r.total_expense) : 0,
-        ['all', 'income', 'expense'].includes(String(r.notify_type)) ? String(r.notify_type) : 'all',
-        Number.isFinite(Number(r.min_amount)) ? Number(r.min_amount) : 0,
-        Number(r.notify_enabled ?? 1) ? 1 : 0,
-        Number.isFinite(Number(r.scan_interval_minutes)) && Number(r.scan_interval_minutes) >= 1 ? Number(r.scan_interval_minutes) : 5,
-        r.notify_chat_ids ?? null,
-        Number(r.is_active ?? 1) ? 1 : 0,
-        Number(r.is_initial_sync ?? 0) ? 1 : 0,
-        r.backfill_cursor ?? null,
-        Number(r.backfill_done ?? 0) ? 1 : 0,
-        r.last_scan_at ?? null,
-        r.last_error ?? null,
-        Number.isFinite(Number(r.consecutive_errors)) ? Number(r.consecutive_errors) : 0,
-        safeWebhookUrl,
-        webhookHeadersVal,
-        r.last_webhook_status ?? null,
-        Number.isFinite(Number(r.created_at)) ? Number(r.created_at) : nowSec,
-        Number.isFinite(Number(r.updated_at)) ? Number(r.updated_at) : nowSec
-      )
-    );
-  }
+      `);
+  const sourceStmts = validSources.map(({ r, cid, jobNo, safeWebhookUrl }, idx) =>
+    sourceStmt.bind(
+      Number(r.id),
+      jobNo,
+      r.code ?? null,
+      cid,
+      String(r.chat_type || 'private'),
+      r.chat_title ?? null,
+      String(r.encoded_id),
+      String(r.source_url || `https://statement.cake.vn/view?encoded_id=${r.encoded_id}`),
+      r.alias_name ?? null,
+      r.owner_name ?? null,
+      r.account_id ?? null,
+      Number.isFinite(Number(r.balance)) ? Number(r.balance) : 0,
+      Number.isFinite(Number(r.total_income)) ? Number(r.total_income) : 0,
+      Number.isFinite(Number(r.total_expense)) ? Number(r.total_expense) : 0,
+      ['all', 'income', 'expense'].includes(String(r.notify_type)) ? String(r.notify_type) : 'all',
+      Number.isFinite(Number(r.min_amount)) ? Number(r.min_amount) : 0,
+      Number(r.notify_enabled ?? 1) ? 1 : 0,
+      Number.isFinite(Number(r.scan_interval_minutes)) && Number(r.scan_interval_minutes) >= 1 ? Number(r.scan_interval_minutes) : 5,
+      r.notify_chat_ids ?? null,
+      Number(r.is_active ?? 1) ? 1 : 0,
+      Number(r.is_initial_sync ?? 0) ? 1 : 0,
+      r.backfill_cursor ?? null,
+      Number(r.backfill_done ?? 0) ? 1 : 0,
+      r.last_scan_at ?? null,
+      r.last_error ?? null,
+      Number.isFinite(Number(r.consecutive_errors)) ? Number(r.consecutive_errors) : 0,
+      safeWebhookUrl,
+      sourceHeaderVals[idx],
+      r.last_webhook_status ?? null,
+      Number.isFinite(Number(r.created_at)) ? Number(r.created_at) : nowSec,
+      Number.isFinite(Number(r.updated_at)) ? Number(r.updated_at) : nowSec
+    )
+  );
 
-  // 3. transactions (re-hash to canonical tx_hash & deduplicate legacy hash mismatches)
+  // 3. transactions (dedupe synchronously via canonical key; SHA-256 only kept rows in chunks of 50)
   const dedupedTxMap = new Map();
   let dedupedTransactionsCount = 0;
   for (const r of transactions) {
     if (!r?.source_id || !r?.tx_hash) continue;
     const sourceId = Number(r.source_id);
     const encId = encodedIdBySourceId.get(sourceId) || String(sourceId);
-    let canonicalHash = String(r.tx_hash);
-    if (r.tx_time_str) {
-      canonicalHash = await computeTxHash(encId, {
-        time: r.tx_time_str,
-        amount: Number(r.amount || 0),
-        title: r.title ?? '',
-        description: r.description ?? '',
-        detail: r.detail ?? '',
-      });
-    }
-    const key = `${sourceId}:${canonicalHash}`;
+    const canonKey = r.tx_time_str
+      ? buildCanonicalTxKey(encId, {
+          time: r.tx_time_str,
+          amount: Number(r.amount || 0),
+          title: r.title ?? '',
+          description: r.description ?? '',
+          detail: r.detail ?? '',
+        })
+      : String(r.tx_hash);
+    const key = `${sourceId}|${canonKey}`;
     const existing = dedupedTxMap.get(key);
     if (!existing) {
-      dedupedTxMap.set(key, { row: r, txHash: canonicalHash });
+      dedupedTxMap.set(key, { row: r, encId });
     } else {
       dedupedTransactionsCount += 1;
       const existingHasNote = Boolean(String(existing.row?.note || '').trim());
@@ -432,51 +461,77 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
         (!existingHasNote && currentHasNote) ||
         (existingHasNote === currentHasNote && Number(r.id || 0) < Number(existing.row.id || 0));
       if (preferCurrent) {
-        dedupedTxMap.set(key, { row: r, txHash: canonicalHash });
+        dedupedTxMap.set(key, { row: r, encId });
       }
     }
   }
 
-  const txStmts = [];
-  for (const { row: r, txHash } of dedupedTxMap.values()) {
-    txStmts.push(
-      db.prepare(`
+  const keptTxEntries = [...dedupedTxMap.values()];
+  const keptTxHashes = new Array(keptTxEntries.length);
+  for (let i = 0; i < keptTxEntries.length; i += HASH_CHUNK_SIZE) {
+    const end = Math.min(keptTxEntries.length, i + HASH_CHUNK_SIZE);
+    const chunkPromises = [];
+    for (let j = i; j < end; j++) {
+      const { row: r, encId } = keptTxEntries[j];
+      if (r.tx_time_str) {
+        chunkPromises.push(
+          computeTxHash(encId, {
+            time: r.tx_time_str,
+            amount: Number(r.amount || 0),
+            title: r.title ?? '',
+            description: r.description ?? '',
+            detail: r.detail ?? '',
+          })
+        );
+      } else {
+        chunkPromises.push(Promise.resolve(String(r.tx_hash)));
+      }
+    }
+    const chunkResults = await Promise.all(chunkPromises);
+    for (let k = 0; k < chunkResults.length; k++) {
+      keptTxHashes[i + k] = chunkResults[k];
+    }
+  }
+
+  const txStmt = db.prepare(`
         INSERT OR IGNORE INTO transactions (
           id, source_id, chat_id, tx_hash, title, description, detail,
           amount, tx_type, tx_time_str, tx_timestamp, is_refund, notified, note, created_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
-        Number(r.id),
-        Number(r.source_id),
-        String(r.chat_id || ''),
-        txHash,
-        String(r.title || 'Giao dịch'),
-        r.description ?? null,
-        r.detail ?? null,
-        Number(r.amount || 0),
-        String(r.tx_type || 'expense'),
-        String(r.tx_time_str || ''),
-        Number(r.tx_timestamp || 0),
-        Number(r.is_refund || 0),
-        Number(r.notified || 0),
-        r.note ?? null,
-        Number(r.created_at || nowSec)
-      )
-    );
-  }
+      `);
+  const txStmts = keptTxEntries.map(({ row: r }, idx) =>
+    txStmt.bind(
+      Number(r.id),
+      Number(r.source_id),
+      String(r.chat_id || ''),
+      keptTxHashes[idx],
+      String(r.title || 'Giao dịch'),
+      r.description ?? null,
+      r.detail ?? null,
+      Number(r.amount || 0),
+      String(r.tx_type || 'expense'),
+      String(r.tx_time_str || ''),
+      Number(r.tx_timestamp || 0),
+      Number(r.is_refund || 0),
+      Number(r.notified || 0),
+      r.note ?? null,
+      Number(r.created_at || nowSec)
+    )
+  );
 
   // 4. bot_users (preserve password_hash)
-  const userStmts = [];
-  for (const r of botUsers) {
-    if (!r?.chat_id) continue;
-    userStmts.push(
-      db.prepare(`
+  const userStmt = db.prepare(`
         INSERT OR REPLACE INTO bot_users (
           chat_id, user_id, username, full_name, chat_type, chat_title,
           is_blocked, note, max_sources, min_scan_interval, last_command,
           password_hash, first_seen_at, last_seen_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
+      `);
+  const userStmts = [];
+  for (const r of botUsers) {
+    if (!r?.chat_id) continue;
+    userStmts.push(
+      userStmt.bind(
         String(r.chat_id),
         r.user_id ?? null,
         r.username ?? null,
@@ -496,6 +551,12 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
   }
 
   // 5. share_links (validate http(s) scheme only)
+  const shareStmt = db.prepare(`
+        INSERT OR REPLACE INTO share_links (
+          id, created_by_chat_id, created_by_role, created_by_name, created_from,
+          title, source_ids, share_url, alias, expires_at, revoked, created_at
+        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
+      `);
   const shareStmts = [];
   for (const r of shareLinks) {
     if (!r?.id || !r?.share_url) continue;
@@ -508,12 +569,7 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
       continue;
     }
     shareStmts.push(
-      db.prepare(`
-        INSERT OR REPLACE INTO share_links (
-          id, created_by_chat_id, created_by_role, created_by_name, created_from,
-          title, source_ids, share_url, alias, expires_at, revoked, created_at
-        ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
+      shareStmt.bind(
         String(r.id),
         String(r.created_by_chat_id || 'admin'),
         String(r.created_by_role || 'admin'),
@@ -531,16 +587,17 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
   }
 
   // 6. admin_passkeys
-  const pkStmts = [];
-  for (const r of adminPasskeys) {
-    if (!r?.id || !r?.public_key_jwk) continue;
-    pkStmts.push(
-      db.prepare(`
+  const pkStmt = db.prepare(`
         INSERT OR REPLACE INTO admin_passkeys (
           id, name, rp_id, public_key_jwk, algorithm, sign_count,
           transports, created_at, last_used_at
         ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
+      `);
+  const pkStmts = [];
+  for (const r of adminPasskeys) {
+    if (!r?.id || !r?.public_key_jwk) continue;
+    pkStmts.push(
+      pkStmt.bind(
         String(r.id),
         String(r.name || 'Passkey'),
         String(r.rp_id || ''),
@@ -555,14 +612,15 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
   }
 
   // 7. scan_logs
+  const logStmt = db.prepare(`
+        INSERT INTO scan_logs (id, source_id, log_type, status, new_tx_count, duration_ms, error_message, scanned_at)
+        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+      `);
   const logStmts = [];
   for (const r of scanLogs) {
     if (!r?.source_id) continue;
     logStmts.push(
-      db.prepare(`
-        INSERT INTO scan_logs (id, source_id, log_type, status, new_tx_count, duration_ms, error_message, scanned_at)
-        VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-      `).bind(
+      logStmt.bind(
         Number(r.id),
         Number(r.source_id),
         String(r.log_type || 'scan'),
@@ -578,15 +636,16 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
   // 8. user_sessions (optional for backwards compatibility with older backups)
   const sessionStmts = [];
   if (hasBackupUserSessions) {
-    for (const r of userSessions) {
-      if (!r?.jti || !r?.role || !r?.chat_id) continue;
-      sessionStmts.push(
-        db.prepare(`
+    const sessionStmt = db.prepare(`
           INSERT OR REPLACE INTO user_sessions (
             jti, role, chat_id, auth_method, device_label, user_agent,
             ip_address, last_activity_at, expires_at, revoked, created_at
           ) VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, ?)
-        `).bind(
+        `);
+    for (const r of userSessions) {
+      if (!r?.jti || !r?.role || !r?.chat_id) continue;
+      sessionStmts.push(
+        sessionStmt.bind(
           String(r.jti),
           String(r.role),
           String(r.chat_id),
@@ -629,6 +688,7 @@ export async function restoreFullBackup(db, envelope, password = '', options = {
       scan_logs: logStmts.length,
       user_sessions: sessionStmts.length,
       undecryptable_secrets: undecryptableSecrets,
+      rejected_webhooks: rejectedWebhooks,
     },
   };
 }

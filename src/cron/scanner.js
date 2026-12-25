@@ -337,7 +337,9 @@ export async function runScheduledScan(env, options = {}) {
 
     for (const grp of dueGroups) {
       const startMs = Date.now();
-      const subscribers = await getSourcesByEncodedId(env.DB, grp.encodedId);
+      const subscribers = activeSources.length < 50
+        ? grp.subscribers
+        : await getSourcesByEncodedId(env.DB, grp.encodedId);
       if (!subscribers.length) continue;
 
       const hasInitial = subscribers.some((s) => Number(s.is_initial_sync) === 1);

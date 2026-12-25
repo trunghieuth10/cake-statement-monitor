@@ -3,6 +3,11 @@
 // Works identically on Cloudflare Workers and Node.js 22+ (server.mjs / Docker) with zero dependencies.
 
 const textEncoder = new TextEncoder();
+const textDecoder = new TextDecoder();
+const EMPTY_SHA256 = 'e3b0c44298fc1c149afbf4c8996fb92427ae41e4649b934ca495991b7852b855';
+const HEX_LUT = Array.from({ length: 256 }, (_, i) => i.toString(16).padStart(2, '0'));
+const KSIGNING_CACHE_LIMIT = 8;
+const kSigningCache = new Map();
 
 export const DEFAULT_R2_MAX_BACKUPS = 10;
 export const DEFAULT_R2_INTERVAL_HOURS = 24;
@@ -15,13 +20,14 @@ function toHex(bytes) {
   const arr = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let out = '';
   for (let i = 0; i < arr.length; i++) {
-    out += arr[i].toString(16).padStart(2, '0');
+    out += HEX_LUT[arr[i]];
   }
   return out;
 }
 
 async function sha256Hex(data) {
   const bytes = typeof data === 'string' ? textEncoder.encode(data) : data;
+  if (!bytes || bytes.byteLength === 0) return EMPTY_SHA256;
   const digest = await crypto.subtle.digest('SHA-256', bytes);
   return toHex(digest);
 }
@@ -37,6 +43,34 @@ async function hmacSha256(keyData, message) {
   );
   const sig = await crypto.subtle.sign('HMAC', key, textEncoder.encode(message));
   return new Uint8Array(sig);
+}
+
+async function getSigningKey(dateStamp, region, secretAccessKey) {
+  const cacheKey = `${dateStamp}|${region}|${secretAccessKey}`;
+  const cached = kSigningCache.get(cacheKey);
+  if (cached) return cached;
+  const keyPromise = (async () => {
+    const kDate = await hmacSha256(`AWS4${secretAccessKey}`, dateStamp);
+    const kRegion = await hmacSha256(kDate, region);
+    const kService = await hmacSha256(kRegion, 's3');
+    const kSigningBytes = await hmacSha256(kService, 'aws4_request');
+    return crypto.subtle.importKey(
+      'raw',
+      kSigningBytes,
+      { name: 'HMAC', hash: 'SHA-256' },
+      false,
+      ['sign']
+    );
+  })();
+  keyPromise.catch(() => {
+    if (kSigningCache.get(cacheKey) === keyPromise) kSigningCache.delete(cacheKey);
+  });
+  if (kSigningCache.size >= KSIGNING_CACHE_LIMIT) {
+    const oldest = kSigningCache.keys().next().value;
+    if (oldest !== undefined) kSigningCache.delete(oldest);
+  }
+  kSigningCache.set(cacheKey, keyPromise);
+  return keyPromise;
 }
 
 function encodeRfc3986(str) {
@@ -183,6 +217,7 @@ export async function signS3Request({
   bodyBytes = null,
   contentType = '',
   date = new Date(),
+  unsignedPayload = false,
 }) {
   const parsed = new URL(url);
   const httpMethod = String(method || 'GET').toUpperCase();
@@ -191,7 +226,9 @@ export async function signS3Request({
     : bodyBytes
       ? new Uint8Array(bodyBytes)
       : new Uint8Array(0);
-  const payloadHash = await sha256Hex(payloadBytes);
+  const payloadHash = unsignedPayload
+    ? 'UNSIGNED-PAYLOAD'
+    : (payloadBytes.byteLength === 0 ? EMPTY_SHA256 : await sha256Hex(payloadBytes));
   const { amzDate, dateStamp } = buildAmzDate(date);
   const cleanRegion = String(region || 'auto').trim() || 'auto';
 
@@ -244,11 +281,9 @@ export async function signS3Request({
     await sha256Hex(canonicalRequest),
   ].join('\n');
 
-  const kDate = await hmacSha256(`AWS4${secretAccessKey}`, dateStamp);
-  const kRegion = await hmacSha256(kDate, cleanRegion);
-  const kService = await hmacSha256(kRegion, 's3');
-  const kSigning = await hmacSha256(kService, 'aws4_request');
-  const signature = toHex(await hmacSha256(kSigning, stringToSign));
+  const signingKey = await getSigningKey(dateStamp, cleanRegion, secretAccessKey);
+  const sigBuf = await crypto.subtle.sign('HMAC', signingKey, textEncoder.encode(stringToSign));
+  const signature = toHex(new Uint8Array(sigBuf));
 
   const authorization = `AWS4-HMAC-SHA256 Credential=${accessKeyId}/${credentialScope}, SignedHeaders=${signedHeaders}, Signature=${signature}`;
 
@@ -309,23 +344,19 @@ async function readResponseTextLimited(res, maxBytes) {
     out.set(c, offset);
     offset += c.byteLength;
   }
-  return new TextDecoder().decode(out);
+  return textDecoder.decode(out);
 }
 
+const XML_ENTITY_MAP = { amp: '&', lt: '<', gt: '>', quot: '"', apos: "'" };
 function decodeXmlEntities(str) {
-  return String(str || '')
-    .replace(/&amp;/g, '&')
-    .replace(/&lt;/g, '<')
-    .replace(/&gt;/g, '>')
-    .replace(/&quot;/g, '"')
-    .replace(/&apos;/g, "'");
+  return String(str || '').replace(/&(amp|lt|gt|quot|apos);/g, (_, e) => XML_ENTITY_MAP[e]);
 }
 
 const MAX_S3_XML_BYTES = 2 * 1024 * 1024;
 const MAX_S3_GET_BYTES = 12 * 1024 * 1024;
 const MAX_S3_LIST_ITEMS = 1000;
 
-export function parseS3ListXml(xmlText) {
+export function parseS3ListXml(xmlText, { sort = true } = {}) {
   const text = String(xmlText || '').slice(0, MAX_S3_XML_BYTES);
   const items = [];
   const blockRegex = /<Contents>([\s\S]*?)<\/Contents>/gi;
@@ -348,14 +379,16 @@ export function parseS3ListXml(xmlText) {
       last_modified: lastModified,
       size,
       etag: etagMatch ? decodeXmlEntities(etagMatch[1].replace(/"/g, '').trim()) : '',
+      _ts: lastModified ? (Date.parse(lastModified) || 0) : 0,
     });
   }
-  items.sort((a, b) => {
-    const ta = Date.parse(a.last_modified || '') || 0;
-    const tb = Date.parse(b.last_modified || '') || 0;
-    if (tb !== ta) return tb - ta;
-    return b.key.localeCompare(a.key);
-  });
+  if (sort) {
+    items.sort((a, b) => {
+      if (b._ts !== a._ts) return b._ts - a._ts;
+      return b.key.localeCompare(a.key);
+    });
+    for (let i = 0; i < items.length; i++) delete items[i]._ts;
+  }
   return items;
 }
 
@@ -371,6 +404,7 @@ export async function s3PutObject(cfg, key, body, contentType = 'application/jso
     secretAccessKey: cfg.secret_access_key,
     bodyBytes,
     contentType,
+    unsignedPayload: true,
   });
 
   const res = await fetch(url, {
@@ -381,11 +415,14 @@ export async function s3PutObject(cfg, key, body, contentType = 'application/jso
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (res.status >= 300 && res.status < 400) {
+    try { await res.body?.cancel?.(); } catch {}
     throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
   }
   if (!res.ok) {
+    try { await res.body?.cancel?.(); } catch {}
     throw new Error(`Upload R2/S3 thất bại (HTTP ${res.status}).`);
   }
+  try { await res.body?.cancel?.(); } catch {}
   return { ok: true, key, size: bodyBytes.byteLength };
 }
 
@@ -407,9 +444,11 @@ export async function s3GetObject(cfg, key, timeoutMs = 20000) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (res.status >= 300 && res.status < 400) {
+    try { await res.body?.cancel?.(); } catch {}
     throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
   }
   if (!res.ok) {
+    try { await res.body?.cancel?.(); } catch {}
     throw new Error(`Tải bản sao lưu từ R2/S3 thất bại (HTTP ${res.status}).`);
   }
   return await readResponseTextLimited(res, MAX_S3_GET_BYTES);
@@ -433,11 +472,14 @@ export async function s3DeleteObject(cfg, key, timeoutMs = 15000) {
     signal: AbortSignal.timeout(timeoutMs),
   });
   if (res.status >= 300 && res.status < 400) {
+    try { await res.body?.cancel?.(); } catch {}
     throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
   }
   if (!res.ok && res.status !== 204 && res.status !== 404) {
+    try { await res.body?.cancel?.(); } catch {}
     throw new Error(`Xóa bản sao lưu trên R2/S3 thất bại (HTTP ${res.status}).`);
   }
+  try { await res.body?.cancel?.(); } catch {}
   return { ok: true, key };
 }
 
@@ -468,24 +510,25 @@ export async function s3ListObjects(cfg, prefixOverride = undefined, timeoutMs =
       signal: AbortSignal.timeout(timeoutMs),
     });
     if (res.status >= 300 && res.status < 400) {
+      try { await res.body?.cancel?.(); } catch {}
       throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
     }
     if (!res.ok) {
+      try { await res.body?.cancel?.(); } catch {}
       throw new Error(`Không thể liệt kê bản sao lưu R2/S3 (HTTP ${res.status}).`);
     }
     const xml = await readResponseTextLimited(res, MAX_S3_XML_BYTES);
-    collected.push(...parseS3ListXml(xml));
+    collected.push(...parseS3ListXml(xml, { sort: false }));
     const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
     const nextMatch = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/i);
     if (!truncated || !nextMatch || collected.length >= MAX_S3_LIST_ITEMS) break;
     continuationToken = decodeXmlEntities(nextMatch[1].trim());
   }
   collected.sort((a, b) => {
-    const ta = Date.parse(a.last_modified || '') || 0;
-    const tb = Date.parse(b.last_modified || '') || 0;
-    if (tb !== ta) return tb - ta;
+    if (b._ts !== a._ts) return b._ts - a._ts;
     return b.key.localeCompare(a.key);
   });
+  for (let i = 0; i < collected.length; i++) delete collected[i]._ts;
   return collected;
 }
 
@@ -496,9 +539,11 @@ export async function enforceS3Retention(cfg, maxBackups = DEFAULT_R2_MAX_BACKUP
   const toKeep = jsonBackups.slice(0, limit);
   const toDelete = jsonBackups.slice(limit);
   let deletedCount = 0;
-  for (const item of toDelete) {
-    await s3DeleteObject(cfg, item.key);
-    deletedCount += 1;
+  const CONCURRENCY = 4;
+  for (let i = 0; i < toDelete.length; i += CONCURRENCY) {
+    const chunk = toDelete.slice(i, i + CONCURRENCY);
+    await Promise.all(chunk.map((item) => s3DeleteObject(cfg, item.key)));
+    deletedCount += chunk.length;
   }
   return { totalFound: jsonBackups.length, keptCount: toKeep.length, deletedCount };
 }

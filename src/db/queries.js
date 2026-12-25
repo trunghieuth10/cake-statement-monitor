@@ -1,5 +1,5 @@
 // src/db/queries.js
-import { computeTxHash } from '../cake/parser.js';
+import { computeTxHash, buildCanonicalTxKey } from '../cake/parser.js';
 
 export const DEFAULT_USER_MAX_SOURCES = 3;
 export const DEFAULT_USER_MIN_SCAN_INTERVAL = 10;
@@ -9,7 +9,7 @@ const HOT_SETTING_KEYS = new Set([
   'allowed_domain',
   'app_name',
   'tx_page_size_options',
-  'tx_default_page_size',
+  'default_tx_page_size',
   'log_level',
   'last_log_prune_at',
   'max_consecutive_scan_errors',
@@ -18,6 +18,17 @@ const HOT_SETTING_KEYS = new Set([
   'telegram_webhook_secret',
   'auth_secret',
   'session_idle_timeout_minutes',
+  'public_share_version',
+  'telegram_webhook_synced',
+  'admin_logged_in',
+  'r2_s3_config',
+  'r2_s3_last_backup_at',
+  'telegram_admin_users',
+  'telegram_menu_config',
+  'telegram_bot_username',
+  'group_admin_only_edit',
+  'group_send_token_to_group',
+  'internal_webhook_bindings',
 ]);
 const HOT_SETTING_TTL_MS = 300_000;
 const globalHotSettingsCache = new Map();
@@ -25,8 +36,9 @@ let dbHotSettingsCache = new WeakMap();
 
 function getHotCacheForDb(db) {
   if (!db) return null;
-  if (db?.constructor?.name === 'D1Database') return globalHotSettingsCache;
-  if (db?.constructor?.name !== 'SqliteD1Shim' && !db?.__enableHotCache) return null;
+  const ctorName = db?.constructor?.name;
+  if (ctorName === 'D1Database' || ctorName === 'D1DatabaseSession') return globalHotSettingsCache;
+  if (ctorName !== 'SqliteD1Shim' && !db?.__enableHotCache) return null;
   let map = dbHotSettingsCache.get(db);
   if (!map) {
     map = new Map();
@@ -73,7 +85,7 @@ export function clampScanInterval(minutes, fallback = 5) {
   return Math.min(1440, n);
 }
 
-export const CURRENT_SCHEMA_VERSION = '2026-12-17.1';
+export const CURRENT_SCHEMA_VERSION = '2026-12-25.2';
 
 export async function ensureSchema(db) {
   if (!db) return;
@@ -218,16 +230,22 @@ export async function ensureSchema(db) {
           new_tx_count INTEGER NOT NULL DEFAULT 0,
           duration_ms INTEGER,
           error_message TEXT,
+          error_code TEXT,
           scanned_at INTEGER NOT NULL DEFAULT (unixepoch()),
           FOREIGN KEY (source_id) REFERENCES cake_sources(id) ON DELETE CASCADE
         )`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_cake_sources_active ON cake_sources (is_active, last_scan_at)`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_cake_sources_chat ON cake_sources (chat_id, is_active)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_cake_sources_encoded_active ON cake_sources (encoded_id, is_active)`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_chat_time ON transactions (chat_id, tx_timestamp DESC)`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_source_time ON transactions (source_id, tx_timestamp DESC)`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_source_type_time ON transactions (source_id, tx_type, tx_timestamp DESC)`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_tx_hash ON transactions (tx_hash)`),
         db.prepare(`CREATE INDEX IF NOT EXISTS idx_scan_logs_source_time ON scan_logs (source_id, scanned_at DESC)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_scan_logs_time ON scan_logs (scanned_at DESC, id DESC)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_user_sessions_expires ON user_sessions (expires_at)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_user_sessions_chat_active ON user_sessions (chat_id, revoked, expires_at)`),
+        db.prepare(`CREATE INDEX IF NOT EXISTS idx_share_links_owner_time ON share_links (created_by_chat_id, created_at DESC)`),
       ]);
 
       const { results: cols } = await db.prepare(`PRAGMA table_info(cake_sources)`).all();
@@ -363,6 +381,12 @@ export async function ensureSchema(db) {
       if (!logColNames.has('log_type')) {
         await db.prepare(`ALTER TABLE scan_logs ADD COLUMN log_type TEXT NOT NULL DEFAULT 'scan'`).run();
       }
+      if (!logColNames.has('error_code')) {
+        await db.prepare(`ALTER TABLE scan_logs ADD COLUMN error_code TEXT`).run();
+      }
+      await db.prepare(
+        `CREATE INDEX IF NOT EXISTS idx_scan_logs_error_code ON scan_logs(error_code, scanned_at DESC)`
+      ).run();
       // Đồng bộ lại transactions.chat_id theo chủ sở hữu hiện tại trên cake_sources
       await db.prepare(`
         UPDATE transactions
@@ -663,7 +687,7 @@ export async function allocateUniqueSourceCode(db) {
   for (let i = 0; i < 8; i++) {
     const candidate = generateSourceCode(6);
     const existing = await db
-      .prepare(`SELECT id FROM cake_sources WHERE LOWER(code) = LOWER(?) LIMIT 1`)
+      .prepare(`SELECT id FROM cake_sources WHERE code = ? LIMIT 1`)
       .bind(candidate)
       .first()
       .catch(() => null);
@@ -677,12 +701,12 @@ export async function getSourceByCode(db, code, chatId = null) {
   if (!clean || !/^[a-z0-9]{4,12}$/.test(clean)) return null;
   if (chatId !== null && chatId !== undefined && String(chatId).trim() !== '') {
     return await db
-      .prepare(`SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count FROM cake_sources s WHERE LOWER(s.code) = ? AND s.chat_id = ? LIMIT 1`)
+      .prepare(`SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count FROM cake_sources s WHERE s.code = ? AND s.chat_id = ? LIMIT 1`)
       .bind(clean, String(chatId))
       .first();
   }
   return await db
-    .prepare(`SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count FROM cake_sources s WHERE LOWER(s.code) = ? LIMIT 1`)
+    .prepare(`SELECT s.*, (SELECT COUNT(*) FROM transactions t WHERE t.source_id = s.id) AS tx_count FROM cake_sources s WHERE s.code = ? LIMIT 1`)
     .bind(clean)
     .first();
 }
@@ -807,7 +831,7 @@ export async function getActiveSources(db, chatId = null, limit = 10, { dueOnly 
       .prepare(`
         SELECT * FROM cake_sources
         WHERE is_active = 1 AND chat_id = ? ${dueClause}
-        ORDER BY COALESCE(last_scan_at, 0) ASC, id ASC
+        ORDER BY last_scan_at ASC, id ASC
         LIMIT ?
       `)
       .bind(String(chatId), limit)
@@ -819,7 +843,7 @@ export async function getActiveSources(db, chatId = null, limit = 10, { dueOnly 
     .prepare(`
       SELECT * FROM cake_sources
       WHERE is_active = 1 ${dueClause}
-      ORDER BY COALESCE(last_scan_at, 0) ASC, id ASC
+      ORDER BY last_scan_at ASC, id ASC
       LIMIT ?
     `)
     .bind(limit)
@@ -827,27 +851,60 @@ export async function getActiveSources(db, chatId = null, limit = 10, { dueOnly 
   return results || [];
 }
 
+export async function getPublicSources(db, chatId, allowedIds = null) {
+  const cols = `id, job_no, code, alias_name, owner_name, balance, total_income, total_expense, is_active`;
+  const hasFilter = Array.isArray(allowedIds) && allowedIds.length > 0;
+  const safeIds = hasFilter
+    ? [...new Set(allowedIds.map((x) => Number(x)).filter((n) => Number.isInteger(n) && n > 0))]
+    : [];
+  const params = [];
+  const conds = [];
+  if (String(chatId) !== 'all') {
+    conds.push(`chat_id = ?`);
+    params.push(String(chatId));
+  }
+  if (safeIds.length === 1) {
+    conds.push(`id = ?`);
+    params.push(safeIds[0]);
+  } else if (safeIds.length > 1) {
+    conds.push(`id IN (${safeIds.map(() => '?').join(', ')})`);
+    params.push(...safeIds);
+  }
+  const where = conds.length ? `WHERE ${conds.join(' AND ')}` : '';
+  const { results } = await db
+    .prepare(`SELECT ${cols} FROM cake_sources ${where} ORDER BY COALESCE(job_no, id) ASC, id ASC`)
+    .bind(...params)
+    .all();
+  return results || [];
+}
+
 async function enrichSourcesWithNotifyTargets(db, sources) {
   if (!sources || !sources.length) return [];
+  const parsedByIdx = new Array(sources.length);
   const allTargetIds = new Set();
-  for (const s of sources) {
-    for (const id of parseNotifyChatIds(s.notify_chat_ids, s.chat_id)) {
-      allTargetIds.add(id);
-    }
+  for (let i = 0; i < sources.length; i++) {
+    const s = sources[i];
+    const ids = parseNotifyChatIds(s.notify_chat_ids, s.chat_id);
+    parsedByIdx[i] = ids;
+    for (const id of ids) allTargetIds.add(id);
   }
   const userMap = new Map();
   if (allTargetIds.size > 0) {
-    const placeholders = [...allTargetIds].map(() => '?').join(',');
-    const { results: uRows } = await db
-      .prepare(`SELECT chat_id, full_name, chat_title, username, chat_type FROM bot_users WHERE chat_id IN (${placeholders})`)
-      .bind(...allTargetIds)
-      .all();
-    for (const u of uRows || []) {
-      userMap.set(String(u.chat_id), u);
+    const idList = [...allTargetIds];
+    for (let offset = 0; offset < idList.length; offset += 90) {
+      const chunk = idList.slice(offset, offset + 90);
+      const placeholders = chunk.map(() => '?').join(',');
+      const { results: uRows } = await db
+        .prepare(`SELECT chat_id, full_name, chat_title, username, chat_type FROM bot_users WHERE chat_id IN (${placeholders})`)
+        .bind(...chunk)
+        .all();
+      for (const u of uRows || []) {
+        userMap.set(String(u.chat_id), u);
+      }
     }
   }
-  return sources.map((s) => {
-    const ids = parseNotifyChatIds(s.notify_chat_ids, s.chat_id);
+  return sources.map((s, idx) => {
+    const ids = parsedByIdx[idx];
     const notify_targets = ids.map((id) => {
       const u = userMap.get(id);
       const isGrp = id.startsWith('-') || u?.chat_type === 'group' || u?.chat_type === 'supergroup' || u?.chat_type === 'channel';
@@ -1089,9 +1146,16 @@ export async function insertTransactionsBatch(db, sourceId, chatId, transactions
 
 export async function markTransactionsNotifiedByHashes(db, sourceId, txHashes) {
   if (!txHashes || !txHashes.length) return;
-  const stmt = db.prepare(`UPDATE transactions SET notified = 1 WHERE source_id = ? AND tx_hash = ?`);
-  const stmts = txHashes.map((h) => stmt.bind(Number(sourceId), h));
-  await runInBatches(db, stmts);
+  const CHUNK_SIZE = 90;
+  const sid = Number(sourceId);
+  for (let i = 0; i < txHashes.length; i += CHUNK_SIZE) {
+    const chunk = txHashes.slice(i, i + CHUNK_SIZE);
+    const placeholders = chunk.map(() => '?').join(', ');
+    await db
+      .prepare(`UPDATE transactions SET notified = 1 WHERE source_id = ? AND tx_hash IN (${placeholders})`)
+      .bind(sid, ...chunk)
+      .run();
+  }
 }
 
 export const DEFAULT_MAX_CONSECUTIVE_SCAN_ERRORS = 3;
@@ -1178,12 +1242,17 @@ export async function insertScanLog(db, {
   })) {
     return { skipped: true, logLevel: rawLevel || 'all' };
   }
+  const errCode = classifyLogError({
+    log_type: normalizedType,
+    status: normalizedStatus,
+    error_message: errorMessage,
+  }).code;
   return await db
     .prepare(`
-      INSERT INTO scan_logs (source_id, log_type, status, new_tx_count, duration_ms, error_message)
-      VALUES (?, ?, ?, ?, ?, ?)
+      INSERT INTO scan_logs (source_id, log_type, status, new_tx_count, duration_ms, error_message, error_code)
+      VALUES (?, ?, ?, ?, ?, ?, ?)
     `)
-    .bind(Number(sourceId), normalizedType, normalizedStatus, normalizedCount, normalizedDur, errorMessage)
+    .bind(Number(sourceId), normalizedType, normalizedStatus, normalizedCount, normalizedDur, errorMessage, errCode)
     .run();
 }
 
@@ -1377,6 +1446,22 @@ const LOG_SORT_MAP = {
   duration_asc: 'COALESCE(l.duration_ms, 999999999) ASC, l.scanned_at DESC, l.id DESC',
 };
 
+const ERROR_CODE_META = {
+  NONE: { code: 'NONE', label: 'OK', group: 'ok' },
+  PARTIAL: { code: 'PARTIAL', label: 'PARTIAL', group: 'partial' },
+  HTTP_429: { code: 'HTTP_429', label: 'HTTP 429', group: 'http_429' },
+  HTTP_404: { code: 'HTTP_404', label: 'HTTP 404', group: 'http_4xx' },
+  HTTP_401_403: { code: 'HTTP_401_403', label: 'HTTP 401/403', group: 'http_4xx' },
+  HTTP_5XX: { code: 'HTTP_5XX', label: 'HTTP 5xx', group: 'http_5xx' },
+  HTTP_4XX: { code: 'HTTP_4XX', label: 'HTTP 4xx', group: 'http_4xx' },
+  TIMEOUT: { code: 'TIMEOUT', label: 'TIMEOUT', group: 'timeout' },
+  SSRF_BLOCKED: { code: 'SSRF_BLOCKED', label: 'BLOCKED', group: 'blocked' },
+  PARSE_ERROR: { code: 'PARSE_ERROR', label: 'PARSE', group: 'parse' },
+  NETWORK_ERROR: { code: 'NETWORK_ERROR', label: 'NETWORK', group: 'network' },
+  JOB_ERROR: { code: 'JOB_ERROR', label: 'JOB_ERR', group: 'job' },
+  OTHER_ERROR: { code: 'OTHER_ERROR', label: 'ERR', group: 'other' },
+};
+
 export async function listScanLogs(db, { sourceId = null, status = null, logType = null, errorCode = null, q = '', itemStatus = '', sort = 'newest', limit = 80, offset = 0 } = {}) {
   const where = [];
   const params = [];
@@ -1396,25 +1481,28 @@ export async function listScanLogs(db, { sourceId = null, status = null, logType
   const cleanErrCode = String(errorCode || '').trim().toUpperCase();
   if (cleanErrCode && cleanErrCode !== 'ALL') {
     if (cleanErrCode === 'PARTIAL') {
-      where.push(`COALESCE(l.error_message, '') LIKE '[Partial]%'`);
+      where.push(`(l.error_code = 'PARTIAL' OR (l.error_code IS NULL AND COALESCE(l.error_message, '') LIKE '[Partial]%'))`);
     } else if (cleanErrCode === 'HTTP_429') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%429%')`);
+      where.push(`(l.error_code = 'HTTP_429' OR (l.error_code IS NULL AND l.status = 'error' AND LOWER(COALESCE(l.error_message, '')) LIKE '%429%'))`);
     } else if (cleanErrCode === 'HTTP_404') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%404%')`);
+      where.push(`(l.error_code = 'HTTP_404' OR (l.error_code IS NULL AND l.status = 'error' AND LOWER(COALESCE(l.error_message, '')) LIKE '%404%'))`);
     } else if (cleanErrCode === 'HTTP_401_403') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%401%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%403%')`);
+      where.push(`(l.error_code = 'HTTP_401_403' OR (l.error_code IS NULL AND l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%401%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%403%')))`);
     } else if (cleanErrCode === 'HTTP_5XX') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%http 5%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%500%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%502%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%503%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%504%')`);
+      where.push(`(l.error_code = 'HTTP_5XX' OR (l.error_code IS NULL AND l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%http 5%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%500%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%502%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%503%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%504%')))`);
     } else if (cleanErrCode === 'TIMEOUT') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%timeout%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%timed out%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%quá thời gian%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%abort%')`);
+      where.push(`(l.error_code = 'TIMEOUT' OR (l.error_code IS NULL AND l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%timeout%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%timed out%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%quá thời gian%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%abort%')))`);
     } else if (cleanErrCode === 'SSRF_BLOCKED') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%ssrf%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%redirect%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%chặn%')`);
+      where.push(`(l.error_code = 'SSRF_BLOCKED' OR (l.error_code IS NULL AND l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%ssrf%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%redirect%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%chặn%')))`);
     } else if (cleanErrCode === 'PARSE_ERROR') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%parse%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%json%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%phân tích%')`);
+      where.push(`(l.error_code = 'PARSE_ERROR' OR (l.error_code IS NULL AND l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%parse%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%json%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%phân tích%')))`);
     } else if (cleanErrCode === 'NETWORK_ERROR') {
-      where.push(`l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%network%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%fetch%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%kết nối%')`);
+      where.push(`(l.error_code = 'NETWORK_ERROR' OR (l.error_code IS NULL AND l.status = 'error' AND (LOWER(COALESCE(l.error_message, '')) LIKE '%network%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%fetch%' OR LOWER(COALESCE(l.error_message, '')) LIKE '%kết nối%')))`);
     } else if (cleanErrCode === 'JOB_ERROR') {
-      where.push(`l.status = 'error' AND COALESCE(l.log_type, 'scan') = 'job'`);
+      where.push(`(l.error_code = 'JOB_ERROR' OR (l.error_code IS NULL AND l.status = 'error' AND COALESCE(l.log_type, 'scan') = 'job'))`);
+    } else if (ERROR_CODE_META[cleanErrCode]) {
+      where.push(`l.error_code = ?`);
+      params.push(cleanErrCode);
     }
   }
   const cleanItemStatus = String(itemStatus || '').trim().toLowerCase();
@@ -1434,11 +1522,12 @@ export async function listScanLogs(db, { sourceId = null, status = null, logType
   const safeLimit = Math.min(200, Math.max(1, Math.trunc(Number(limit) || 80)));
   const safeOffset = Math.max(0, Math.trunc(Number(offset) || 0));
 
-  const { results: rawItems } = await db
+  // Keep the main list query prepared first (contract relied upon by tests inspecting capturedSqls[0])
+  const listPromise = db
     .prepare(`
       SELECT
         l.id, l.source_id, COALESCE(l.log_type, 'scan') AS log_type,
-        l.status, l.new_tx_count, l.duration_ms, l.error_message, l.scanned_at,
+        l.status, l.new_tx_count, l.duration_ms, l.error_message, l.error_code, l.scanned_at,
         s.alias_name, s.job_no
       FROM scan_logs l
       LEFT JOIN cake_sources s ON s.id = l.source_id
@@ -1449,8 +1538,42 @@ export async function listScanLogs(db, { sourceId = null, status = null, logType
     .bind(...params, safeLimit, safeOffset)
     .all();
 
-  const items = (rawItems || []).map((row) => {
-    const errMeta = classifyLogError(row);
+  const statsPromise = db
+    .prepare(`
+      SELECT
+        COUNT(*) AS total,
+        COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS errors,
+        COALESCE(SUM(CASE WHEN COALESCE(log_type, 'scan') = 'scan' THEN 1 ELSE 0 END), 0) AS scans,
+        COALESCE(SUM(CASE WHEN COALESCE(log_type, 'scan') = 'webhook' THEN 1 ELSE 0 END), 0) AS webhooks,
+        COALESCE(SUM(CASE WHEN COALESCE(log_type, 'scan') = 'job' THEN 1 ELSE 0 END), 0) AS jobs,
+        COALESCE(SUM(CASE WHEN error_code = 'PARTIAL' OR (error_code IS NULL AND COALESCE(error_message, '') LIKE '[Partial]%') THEN 1 ELSE 0 END), 0) AS partials,
+        COALESCE(SUM(CASE WHEN error_code = 'HTTP_429' OR (error_code IS NULL AND status = 'error' AND LOWER(COALESCE(error_message, '')) LIKE '%429%') THEN 1 ELSE 0 END), 0) AS err_429,
+        COALESCE(SUM(CASE WHEN error_code = 'HTTP_5XX' OR (error_code IS NULL AND status = 'error' AND (LOWER(COALESCE(error_message, '')) LIKE '%http 5%' OR LOWER(COALESCE(error_message, '')) LIKE '%500%' OR LOWER(COALESCE(error_message, '')) LIKE '%502%' OR LOWER(COALESCE(error_message, '')) LIKE '%503%' OR LOWER(COALESCE(error_message, '')) LIKE '%504%')) THEN 1 ELSE 0 END), 0) AS err_5xx,
+        COALESCE(SUM(CASE WHEN error_code = 'TIMEOUT' OR (error_code IS NULL AND status = 'error' AND (LOWER(COALESCE(error_message, '')) LIKE '%timeout%' OR LOWER(COALESCE(error_message, '')) LIKE '%timed out%' OR LOWER(COALESCE(error_message, '')) LIKE '%quá thời gian%')) THEN 1 ELSE 0 END), 0) AS err_timeout,
+        MIN(scanned_at) AS oldest_at
+      FROM scan_logs
+    `)
+    .first();
+
+  const errPromise = Promise.resolve()
+    .then(() =>
+      db
+        .prepare(`
+          SELECT COALESCE(log_type, 'scan') AS log_type, status, error_message, error_code
+          FROM scan_logs
+          WHERE status = 'error' OR error_code = 'PARTIAL' OR COALESCE(error_message, '') LIKE '[Partial]%'
+          LIMIT 500
+        `)
+        .all()
+    )
+    .catch(() => null);
+
+  const [listRes, statsRow, errRes] = await Promise.all([listPromise, statsPromise, errPromise]);
+  const rawItems = listRes?.results || [];
+
+  const items = rawItems.map((row) => {
+    const storedMeta = row.error_code && ERROR_CODE_META[row.error_code] ? ERROR_CODE_META[row.error_code] : null;
+    const errMeta = storedMeta || classifyLogError(row);
     return {
       ...row,
       error_code: errMeta.code,
@@ -1459,52 +1582,25 @@ export async function listScanLogs(db, { sourceId = null, status = null, logType
     };
   });
 
-  const statsRow = await db
-    .prepare(`
-      SELECT
-        COUNT(*) AS total,
-        COALESCE(SUM(CASE WHEN status = 'error' THEN 1 ELSE 0 END), 0) AS errors,
-        COALESCE(SUM(CASE WHEN COALESCE(log_type, 'scan') = 'scan' THEN 1 ELSE 0 END), 0) AS scans,
-        COALESCE(SUM(CASE WHEN COALESCE(log_type, 'scan') = 'webhook' THEN 1 ELSE 0 END), 0) AS webhooks,
-        COALESCE(SUM(CASE WHEN COALESCE(log_type, 'scan') = 'job' THEN 1 ELSE 0 END), 0) AS jobs,
-        COALESCE(SUM(CASE WHEN COALESCE(error_message, '') LIKE '[Partial]%' THEN 1 ELSE 0 END), 0) AS partials,
-        COALESCE(SUM(CASE WHEN status = 'error' AND LOWER(COALESCE(error_message, '')) LIKE '%429%' THEN 1 ELSE 0 END), 0) AS err_429,
-        COALESCE(SUM(CASE WHEN status = 'error' AND (LOWER(COALESCE(error_message, '')) LIKE '%http 5%' OR LOWER(COALESCE(error_message, '')) LIKE '%500%' OR LOWER(COALESCE(error_message, '')) LIKE '%502%' OR LOWER(COALESCE(error_message, '')) LIKE '%503%' OR LOWER(COALESCE(error_message, '')) LIKE '%504%') THEN 1 ELSE 0 END), 0) AS err_5xx,
-        COALESCE(SUM(CASE WHEN status = 'error' AND (LOWER(COALESCE(error_message, '')) LIKE '%timeout%' OR LOWER(COALESCE(error_message, '')) LIKE '%timed out%' OR LOWER(COALESCE(error_message, '')) LIKE '%quá thời gian%') THEN 1 ELSE 0 END), 0) AS err_timeout,
-        MIN(scanned_at) AS oldest_at
-      FROM scan_logs
-    `)
-    .first();
-
-  let errorCodes = [];
-  try {
-    const errRes = await db
-      .prepare(`
-        SELECT COALESCE(log_type, 'scan') AS log_type, status, error_message
-        FROM scan_logs
-        WHERE status = 'error' OR COALESCE(error_message, '') LIKE '[Partial]%'
-        LIMIT 500
-      `)
-      .all();
-    const codeMap = new Map();
-    for (const r of errRes?.results || []) {
-      const meta = classifyLogError(r);
+  const codeMap = new Map();
+  if (errRes && Array.isArray(errRes.results)) {
+    for (const r of errRes.results) {
+      const storedMeta = r.error_code && ERROR_CODE_META[r.error_code] ? ERROR_CODE_META[r.error_code] : null;
+      const meta = storedMeta || classifyLogError(r);
       if (!meta?.code || meta.code === 'NONE') continue;
       const prev = codeMap.get(meta.code);
       if (prev) prev.count += 1;
       else codeMap.set(meta.code, { code: meta.code, label: meta.label, count: 1 });
     }
-    errorCodes = [...codeMap.values()].sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
-  } catch {
-    const codeMap = new Map();
+  } else {
     for (const it of items) {
       if (!it.error_code || it.error_code === 'NONE') continue;
       const prev = codeMap.get(it.error_code);
       if (prev) prev.count += 1;
       else codeMap.set(it.error_code, { code: it.error_code, label: it.error_label || it.error_code, count: 1 });
     }
-    errorCodes = [...codeMap.values()].sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
   }
+  const errorCodes = [...codeMap.values()].sort((a, b) => b.count - a.count || a.code.localeCompare(b.code));
 
   return {
     items,
@@ -1639,8 +1735,9 @@ export async function searchTransactionsForChat(db, chatId, keyword, limit = 10)
   return results || [];
 }
 
-export async function getTransactionsForExport(db, chatId, startTs = 0, sourceId = null) {
+export async function getTransactionsForExport(db, chatId, startTs = 0, sourceId = null, limit = 10000) {
   const sid = sourceId && Number(sourceId) > 0 ? Number(sourceId) : null;
+  const maxRows = Math.max(1, Math.min(25000, Number(limit) || 10000));
   const sql = `
     SELECT t.id, t.tx_time_str, t.source_id, s.alias_name AS source_name,
            t.tx_type, t.amount, t.description, t.detail, t.note
@@ -1648,11 +1745,12 @@ export async function getTransactionsForExport(db, chatId, startTs = 0, sourceId
     LEFT JOIN cake_sources s ON s.id = t.source_id
     WHERE t.chat_id = ? AND t.tx_timestamp >= ?${sid ? ' AND t.source_id = ?' : ''}
     ORDER BY t.tx_timestamp DESC, t.id DESC
+    LIMIT ?
   `;
   const stmt = db.prepare(sql);
   const { results } = sid
-    ? await stmt.bind(String(chatId), Number(startTs), sid).all()
-    : await stmt.bind(String(chatId), Number(startTs)).all();
+    ? await stmt.bind(String(chatId), Number(startTs), sid, maxRows).all()
+    : await stmt.bind(String(chatId), Number(startTs), maxRows).all();
   return results || [];
 }
 
@@ -1891,33 +1989,74 @@ export async function deleteTransactionsBulk(db, txIds = [], chatId = null, opti
   }
 
   const affectedSet = new Set();
-  for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
-    const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
-    const placeholders = chunk.map(() => '?').join(', ');
-    let findSql = `SELECT DISTINCT source_id FROM transactions WHERE id IN (${placeholders})`;
-    const findParams = [...chunk];
-    if (chatId !== null) {
-      findSql += ' AND chat_id = ?';
-      findParams.push(String(chatId));
+  const useMultiBatch = uniqueIds.length > D1_BATCH_CHUNK_SIZE && typeof db.batch === 'function';
+  if (useMultiBatch) {
+    const findStmts = [];
+    for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      let findSql = `SELECT DISTINCT source_id FROM transactions WHERE id IN (${placeholders})`;
+      const findParams = [...chunk];
+      if (chatId !== null) {
+        findSql += ' AND chat_id = ?';
+        findParams.push(String(chatId));
+      }
+      findStmts.push(db.prepare(findSql).bind(...findParams));
     }
-    const { results } = await db.prepare(findSql).bind(...findParams).all();
-    for (const r of results || []) {
-      if (r?.source_id) affectedSet.add(Number(r.source_id));
+    const findResults = await db.batch(findStmts);
+    for (const batchRes of findResults || []) {
+      for (const r of batchRes?.results || []) {
+        if (r?.source_id) affectedSet.add(Number(r.source_id));
+      }
+    }
+  } else {
+    for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      let findSql = `SELECT DISTINCT source_id FROM transactions WHERE id IN (${placeholders})`;
+      const findParams = [...chunk];
+      if (chatId !== null) {
+        findSql += ' AND chat_id = ?';
+        findParams.push(String(chatId));
+      }
+      const { results } = await db.prepare(findSql).bind(...findParams).all();
+      for (const r of results || []) {
+        if (r?.source_id) affectedSet.add(Number(r.source_id));
+      }
     }
   }
 
   let deletedCount = 0;
-  for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
-    const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
-    const placeholders = chunk.map(() => '?').join(', ');
-    let delSql = `DELETE FROM transactions WHERE id IN (${placeholders})`;
-    const delParams = [...chunk];
-    if (chatId !== null) {
-      delSql += ' AND chat_id = ?';
-      delParams.push(String(chatId));
+  if (useMultiBatch) {
+    const delStmts = [];
+    for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      let delSql = `DELETE FROM transactions WHERE id IN (${placeholders})`;
+      const delParams = [...chunk];
+      if (chatId !== null) {
+        delSql += ' AND chat_id = ?';
+        delParams.push(String(chatId));
+      }
+      delStmts.push(db.prepare(delSql).bind(...delParams));
     }
-    const res = await db.prepare(delSql).bind(...delParams).run();
-    deletedCount += Number(res?.meta?.changes || 0);
+    const delResults = await db.batch(delStmts);
+    for (const res of delResults || []) {
+      deletedCount += Number(res?.meta?.changes || 0);
+    }
+  } else {
+    for (let i = 0; i < uniqueIds.length; i += D1_BATCH_CHUNK_SIZE) {
+      const chunk = uniqueIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
+      const placeholders = chunk.map(() => '?').join(', ');
+      let delSql = `DELETE FROM transactions WHERE id IN (${placeholders})`;
+      const delParams = [...chunk];
+      if (chatId !== null) {
+        delSql += ' AND chat_id = ?';
+        delParams.push(String(chatId));
+      }
+      const res = await db.prepare(delSql).bind(...delParams).run();
+      deletedCount += Number(res?.meta?.changes || 0);
+    }
   }
 
   const affectedSourceIds = [...affectedSet];
@@ -1974,6 +2113,8 @@ function normalizeDedupeText(val) {
   return String(val ?? '').trim().replace(/\s+/g, ' ').toLowerCase();
 }
 
+const SHA256_HEX_RE = /^[0-9a-f]{64}$/;
+
 export async function dedupeTransactions(db, {
   sourceId = null,
   chatId = null,
@@ -2009,47 +2150,50 @@ export async function dedupeTransactions(db, {
   const rows = results || [];
 
   const groups = new Map();
-  for (const r of rows) {
+  for (let i = 0; i < rows.length; i++) {
+    const r = rows[i];
     const encId = r.encoded_id || String(r.source_id);
-    const canonicalHash = r.tx_time_str
-      ? await computeTxHash(encId, {
-          time: r.tx_time_str,
-          amount: Number(r.amount || 0),
-          title: r.title ?? '',
-          description: r.description ?? '',
-          detail: r.detail ?? '',
-        })
-      : String(r.tx_hash);
-
     const groupKey = mode === 'loose'
       ? `${Number(r.source_id)}|${normalizeDedupeTime(r.tx_time_str)}|${Math.trunc(Number(r.amount || 0))}|${normalizeDedupeText(r.description)}`
-      : `${Number(r.source_id)}|${canonicalHash}`;
+      : (r.tx_time_str
+          ? `${Number(r.source_id)}|${buildCanonicalTxKey(encId, {
+              time: r.tx_time_str,
+              amount: Number(r.amount || 0),
+              title: r.title ?? '',
+              description: r.description ?? '',
+              detail: r.detail ?? '',
+            })}`
+          : `${Number(r.source_id)}|${String(r.tx_hash)}`);
 
-    if (!groups.has(groupKey)) groups.set(groupKey, []);
-    groups.get(groupKey).push({ row: r, canonicalHash });
+    let bucket = groups.get(groupKey);
+    if (!bucket) {
+      bucket = [];
+      groups.set(groupKey, bucket);
+    }
+    bucket.push({ row: r, encId });
   }
 
   const deleteIds = [];
-  const rehashUpdates = [];
+  const keepers = [];
   const sampleDuplicates = [];
   const keptCount = groups.size;
 
   for (const entries of groups.values()) {
-    // Ưu tiên giữ dòng: (1) có note -> (2) đã notified -> (3) id nhỏ nhất
-    entries.sort((a, b) => {
-      const aNote = Boolean(String(a.row.note || '').trim()) ? 1 : 0;
-      const bNote = Boolean(String(b.row.note || '').trim()) ? 1 : 0;
-      if (aNote !== bNote) return bNote - aNote;
-      const aNotif = Number(a.row.notified || 0) ? 1 : 0;
-      const bNotif = Number(b.row.notified || 0) ? 1 : 0;
-      if (aNotif !== bNotif) return bNotif - aNotif;
-      return Number(a.row.id) - Number(b.row.id);
-    });
+    if (entries.length > 1) {
+      // Ưu tiên giữ dòng: (1) có note -> (2) đã notified -> (3) id nhỏ nhất
+      entries.sort((a, b) => {
+        const aNote = Boolean(String(a.row.note || '').trim()) ? 1 : 0;
+        const bNote = Boolean(String(b.row.note || '').trim()) ? 1 : 0;
+        if (aNote !== bNote) return bNote - aNote;
+        const aNotif = Number(a.row.notified || 0) ? 1 : 0;
+        const bNotif = Number(b.row.notified || 0) ? 1 : 0;
+        if (aNotif !== bNotif) return bNotif - aNotif;
+        return Number(a.row.id) - Number(b.row.id);
+      });
+    }
 
     const keeper = entries[0];
-    if (keeper.row.tx_hash !== keeper.canonicalHash) {
-      rehashUpdates.push({ id: Number(keeper.row.id), txHash: keeper.canonicalHash });
-    }
+    keepers.push(keeper);
 
     for (let i = 1; i < entries.length; i++) {
       const dup = entries[i].row;
@@ -2070,7 +2214,38 @@ export async function dedupeTransactions(db, {
 
   let deletedCount = 0;
   let rehashedCount = 0;
-  if (!isDryRun) {
+  const rehashUpdates = [];
+  if (isDryRun) {
+    for (let i = 0; i < keepers.length; i++) {
+      const r = keepers[i].row;
+      if (r.tx_time_str && !SHA256_HEX_RE.test(String(r.tx_hash || ''))) {
+        rehashedCount += 1;
+      }
+    }
+  } else {
+    const HASH_CHUNK = 50;
+    const toCheck = keepers.filter((k) => Boolean(k.row.tx_time_str));
+    for (let i = 0; i < toCheck.length; i += HASH_CHUNK) {
+      const chunk = toCheck.slice(i, i + HASH_CHUNK);
+      const hashes = await Promise.all(
+        chunk.map(({ row: r, encId }) =>
+          computeTxHash(encId, {
+            time: r.tx_time_str,
+            amount: Number(r.amount || 0),
+            title: r.title ?? '',
+            description: r.description ?? '',
+            detail: r.detail ?? '',
+          })
+        )
+      );
+      for (let j = 0; j < chunk.length; j++) {
+        const r = chunk[j].row;
+        if (r.tx_hash !== hashes[j]) {
+          rehashUpdates.push({ id: Number(r.id), txHash: hashes[j] });
+        }
+      }
+    }
+
     for (let i = 0; i < deleteIds.length; i += D1_BATCH_CHUNK_SIZE) {
       const chunk = deleteIds.slice(i, i + D1_BATCH_CHUNK_SIZE);
       const placeholders = chunk.map(() => '?').join(', ');
@@ -2078,14 +2253,15 @@ export async function dedupeTransactions(db, {
       deletedCount += Number(res?.meta?.changes || 0);
     }
 
-    for (let i = 0; i < rehashUpdates.length; i += D1_BATCH_CHUNK_SIZE) {
-      const chunk = rehashUpdates.slice(i, i + D1_BATCH_CHUNK_SIZE);
-      const stmts = chunk.map((u) =>
-        db.prepare(`UPDATE OR IGNORE transactions SET tx_hash = ? WHERE id = ?`).bind(u.txHash, u.id)
-      );
-      const resultsBatch = await db.batch(stmts);
-      for (const r of resultsBatch || []) {
-        rehashedCount += Number(r?.meta?.changes || 0);
+    if (rehashUpdates.length > 0) {
+      const updateHashStmt = db.prepare(`UPDATE OR IGNORE transactions SET tx_hash = ? WHERE id = ?`);
+      for (let i = 0; i < rehashUpdates.length; i += D1_BATCH_CHUNK_SIZE) {
+        const chunk = rehashUpdates.slice(i, i + D1_BATCH_CHUNK_SIZE);
+        const stmts = chunk.map((u) => updateHashStmt.bind(u.txHash, u.id));
+        const resultsBatch = await db.batch(stmts);
+        for (const r of resultsBatch || []) {
+          rehashedCount += Number(r?.meta?.changes || 0);
+        }
       }
     }
   }
@@ -2095,7 +2271,7 @@ export async function dedupeTransactions(db, {
     keptCount,
     duplicateCount: deleteIds.length,
     deletedCount,
-    rehashedCount: isDryRun ? rehashUpdates.length : rehashedCount,
+    rehashedCount,
     matchMode: mode,
     dryRun: isDryRun,
     sampleDuplicates,
@@ -2311,6 +2487,12 @@ export async function listAdminPasskeys(db) {
   return results || [];
 }
 
+export async function hasAnyAdminPasskey(db) {
+  if (!db) return false;
+  const row = await db.prepare(`SELECT 1 AS ok FROM admin_passkeys LIMIT 1`).first();
+  return Boolean(row);
+}
+
 export async function getAdminPasskeyById(db, id) {
   if (!db || !id) return null;
   return await db
@@ -2380,7 +2562,9 @@ export async function validateAndTouchSession(db, jti, nowSec = Math.floor(Date.
     return { valid: false, error: `Phiên đã tự hết hạn sau ${mins} phút không hoạt động.` };
   }
 
-  if (meta && (!row.device_label || !row.ip_address)) {
+  const needsMeta = !row.device_label || !row.ip_address;
+  const resolvedMeta = needsMeta && meta ? (typeof meta === 'function' ? meta() : meta) : null;
+  if (resolvedMeta && needsMeta) {
     await db
       .prepare(`
         UPDATE user_sessions
@@ -2388,20 +2572,20 @@ export async function validateAndTouchSession(db, jti, nowSec = Math.floor(Date.
             device_label = COALESCE(NULLIF(device_label, ''), ?),
             user_agent   = COALESCE(NULLIF(user_agent, ''), ?),
             ip_address   = COALESCE(NULLIF(ip_address, ''), ?)
-        WHERE jti = ?
+        WHERE jti = ? AND revoked = 0
       `)
       .bind(
         nowSec,
-        meta.deviceLabel ? String(meta.deviceLabel).slice(0, 120) : null,
-        meta.userAgent ? String(meta.userAgent).slice(0, 300) : null,
-        meta.ipAddress ? String(meta.ipAddress).slice(0, 80) : null,
+        resolvedMeta.deviceLabel ? String(resolvedMeta.deviceLabel).slice(0, 120) : null,
+        resolvedMeta.userAgent ? String(resolvedMeta.userAgent).slice(0, 300) : null,
+        resolvedMeta.ipAddress ? String(resolvedMeta.ipAddress).slice(0, 80) : null,
         String(jti)
       )
       .run();
   } else if ((nowSec - Number(row.last_activity_at || 0)) >= 15) {
     await db
-      .prepare(`UPDATE user_sessions SET last_activity_at = ? WHERE jti = ?`)
-      .bind(nowSec, String(jti))
+      .prepare(`UPDATE user_sessions SET last_activity_at = ? WHERE jti = ? AND revoked = 0 AND last_activity_at <= ?`)
+      .bind(nowSec, String(jti), nowSec - 15)
       .run();
   }
 
@@ -2414,6 +2598,14 @@ export async function revokeSession(db, jti) {
     .prepare(`UPDATE user_sessions SET revoked = 1 WHERE jti = ?`)
     .bind(String(jti))
     .run();
+}
+
+export async function revokeOwnedSession(db, jti, chatId, isAdmin = false) {
+  if (!db || !jti) return false;
+  const res = isAdmin
+    ? await db.prepare(`UPDATE user_sessions SET revoked = 1 WHERE jti = ?`).bind(String(jti)).run()
+    : await db.prepare(`UPDATE user_sessions SET revoked = 1 WHERE jti = ? AND chat_id = ?`).bind(String(jti), String(chatId)).run();
+  return Number(res?.meta?.changes || 0) > 0;
 }
 
 export async function getSourcesByEncodedId(db, encodedId) {
@@ -2529,11 +2721,18 @@ export async function getShareLinkById(db, id) {
     .first();
 }
 
+export async function getShareLinkStatusById(db, id) {
+  return await db
+    .prepare(`SELECT id, revoked, expires_at FROM share_links WHERE id = ?`)
+    .bind(String(id))
+    .first();
+}
+
 export async function getShareLinkByAlias(db, rawAlias) {
   const slug = String(rawAlias || '').trim().replace(/^\/+|\/+$/g, '').toLowerCase();
   if (!slug || RESERVED_SHARE_ALIASES.has(slug)) return null;
   return await db
-    .prepare(`${SHARE_LINK_SELECT} WHERE LOWER(s.alias) = ? AND s.revoked = 0 LIMIT 1`)
+    .prepare(`${SHARE_LINK_SELECT} WHERE s.alias = ? AND s.revoked = 0 LIMIT 1`)
     .bind(slug)
     .first();
 }
@@ -2553,7 +2752,7 @@ export async function updateShareLinkAlias(db, id, rawAlias, { isAdmin = false, 
   const alias = normalizeShareAlias(rawAlias);
   if (alias !== null) {
     const clash = await db
-      .prepare(`SELECT id FROM share_links WHERE LOWER(alias) = ? AND revoked = 0 AND id != ? LIMIT 1`)
+      .prepare(`SELECT id FROM share_links WHERE alias = ? AND revoked = 0 AND id != ? LIMIT 1`)
       .bind(alias, String(id))
       .first();
     if (clash) {
@@ -2690,19 +2889,19 @@ export async function isBotUserBlocked(db, chatId) {
 }
 
 export async function listBotUsers(db) {
-  await db
-    .prepare(
-      `INSERT OR IGNORE INTO bot_users (chat_id, user_id, chat_type, chat_title)
-       SELECT DISTINCT chat_id, chat_id, chat_type, chat_title
-       FROM cake_sources
-       WHERE chat_id != 'admin'`
-    )
-    .run();
   const { results } = await db
     .prepare(
-      `SELECT u.*,
-              (SELECT COUNT(*) FROM cake_sources s WHERE s.chat_id = u.chat_id) AS sources_count
+      `SELECT u.chat_id, u.user_id, u.username, u.full_name, u.chat_type, u.chat_title,
+              u.is_blocked, u.note, u.max_sources, u.min_scan_interval, u.last_command,
+              u.first_seen_at, u.last_seen_at,
+              CASE WHEN u.password_hash IS NOT NULL AND u.password_hash != '' THEN 1 ELSE 0 END AS has_password,
+              COALESCE(sc.cnt, 0) AS sources_count
        FROM bot_users u
+       LEFT JOIN (
+         SELECT chat_id, COUNT(*) AS cnt
+         FROM cake_sources
+         GROUP BY chat_id
+       ) sc ON sc.chat_id = u.chat_id
        ORDER BY u.last_seen_at DESC`
     )
     .all();
