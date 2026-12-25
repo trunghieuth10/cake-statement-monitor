@@ -227,10 +227,12 @@ export function buildRequestUrl(req, publicUrl = '', fallbackPort = 8787) {
     const base = String(publicUrl).trim().replace(/\/+$/, '');
     return `${base}${rawPath.startsWith('/') ? rawPath : `/${rawPath}`}`;
   }
-  const xfProto = String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim();
+  const trustProxy = ['1', 'true', 'yes'].includes(String(process.env.TRUST_PROXY || '').toLowerCase());
+  const xfProto = trustProxy ? String(req?.headers?.['x-forwarded-proto'] || '').split(',')[0].trim() : '';
   const proto = xfProto === 'https' || xfProto === 'http' ? xfProto : 'http';
-  const xfHost = String(req?.headers?.['x-forwarded-host'] || '').split(',')[0].trim();
-  const host = xfHost || req?.headers?.host || `localhost:${fallbackPort}`;
+  const xfHost = trustProxy ? String(req?.headers?.['x-forwarded-host'] || '').split(',')[0].trim() : '';
+  const rawHost = xfHost || req?.headers?.host || `localhost:${fallbackPort}`;
+  const host = /^[a-z0-9._:\[\]-]+$/i.test(String(rawHost)) ? String(rawHost) : `localhost:${fallbackPort}`;
   return `${proto}://${host}${rawPath.startsWith('/') ? rawPath : `/${rawPath}`}`;
 }
 

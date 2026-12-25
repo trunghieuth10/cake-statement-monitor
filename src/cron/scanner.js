@@ -27,8 +27,10 @@ export function shouldNotifyTx(source, tx) {
   if (Number(source?.notify_enabled ?? 1) === 0) return false;
   const notifyType = source?.notify_type || 'all';
   if (notifyType !== 'all' && tx.txType !== notifyType) return false;
+  const amt = Number(tx?.amount);
+  if (!Number.isFinite(amt)) return false;
   const minAmount = Number(source?.min_amount || 0);
-  if (minAmount > 0 && Math.abs(tx.amount) < minAmount) return false;
+  if (minAmount > 0 && Math.abs(amt) < minAmount) return false;
   return true;
 }
 

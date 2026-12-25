@@ -52,18 +52,58 @@ function encodeS3Path(pathname) {
     .join('/');
 }
 
+function parseIpv4Parts(ip) {
+  if (!/^\d{1,3}(\.\d{1,3}){3}$/.test(ip)) return null;
+  const parts = ip.split('.').map(Number);
+  if (parts.some((n) => !Number.isInteger(n) || n < 0 || n > 255)) return null;
+  return parts;
+}
+
+function isBlockedIpv4(parts) {
+  const [a, b] = parts;
+  if (a === 0 || a === 10 || a === 127) return true;
+  if (a === 169 && b === 254) return true;
+  if (a === 172 && b >= 16 && b <= 31) return true;
+  if (a === 192 && b === 168) return true;
+  if (a === 100 && b >= 64 && b <= 127) return true;
+  if (a >= 224) return true; // multicast / reserved
+  return false;
+}
+
 function isBlockedHost(hostname) {
-  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '');
+  const h = String(hostname || '').toLowerCase().replace(/^\[|\]$/g, '').replace(/\.+$/, '');
   if (!h) return true;
-  if (h === 'localhost' || h === '::1' || h.endsWith('.local') || h.endsWith('.internal')) return true;
-  if (/^\d{1,3}(\.\d{1,3}){3}$/.test(h)) {
-    const parts = h.split('.').map(Number);
-    const [a, b] = parts;
-    if (a === 0 || a === 10 || a === 127) return true;
-    if (a === 169 && b === 254) return true;
-    if (a === 172 && b >= 16 && b <= 31) return true;
-    if (a === 192 && b === 168) return true;
-    if (a === 100 && b >= 64 && b <= 127) return true;
+  if (
+    h === 'localhost' ||
+    h.endsWith('.localhost') ||
+    h.endsWith('.local') ||
+    h.endsWith('.internal') ||
+    h === 'metadata.google.internal' ||
+    h === 'metadata'
+  ) {
+    return true;
+  }
+  const v4 = parseIpv4Parts(h);
+  if (v4) return isBlockedIpv4(v4);
+
+  if (h.includes(':')) {
+    if (h === '::' || h === '::1' || h === '0:0:0:0:0:0:0:0' || h === '0:0:0:0:0:0:0:1') return true;
+    // Block ULA (fc00::/7), link-local (fe80::/10), multicast (ff00::/8), NAT64 (64:ff9b::), 6to4 (2002::), Teredo (2001::)
+    if (/^(fc|fd|fe[89ab]|ff)/i.test(h)) return true;
+    if (/^(64:ff9b:|2002:|2001:0?:)/i.test(h)) return true;
+    // IPv4-mapped IPv6 in dotted form (::ffff:127.0.0.1) or hex form (::ffff:7f00:1 / ::ffff:7f00:0001)
+    const mappedDot = h.match(/^::ffff:(\d{1,3}(?:\.\d{1,3}){3})$/i);
+    if (mappedDot) {
+      const m = parseIpv4Parts(mappedDot[1]);
+      if (!m || isBlockedIpv4(m)) return true;
+    }
+    const mappedHex = h.match(/^::ffff:([0-9a-f]{1,4}):([0-9a-f]{1,4})$/i);
+    if (mappedHex) {
+      const hi = parseInt(mappedHex[1], 16);
+      const lo = parseInt(mappedHex[2], 16);
+      const m = [(hi >> 8) & 0xff, hi & 0xff, (lo >> 8) & 0xff, lo & 0xff];
+      if (isBlockedIpv4(m)) return true;
+    }
   }
   return false;
 }
@@ -91,15 +131,19 @@ export function validateS3Endpoint(rawUrl) {
 
 export function normalizeS3Bucket(rawBucket) {
   const bucket = String(rawBucket || '').trim();
-  if (!bucket || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/i.test(bucket)) {
-    throw new Error('Tên bucket R2/S3 không hợp lệ (3–63 ký tự chữ, số, dấu chấm hoặc gạch ngang).');
+  if (!bucket || bucket.includes('..') || !/^[a-z0-9][a-z0-9.-]{1,61}[a-z0-9]$/.test(bucket)) {
+    throw new Error('Tên bucket R2/S3 không hợp lệ (3–63 ký tự chữ thường, số, dấu chấm hoặc gạch ngang; không chứa "..").');
   }
   return bucket;
 }
 
 export function normalizeS3Prefix(rawPrefix) {
-  let p = String(rawPrefix || '').trim().replace(/\\/g, '/');
+  let p = String(rawPrefix || '').trim();
   if (!p) return '';
+  if (/[\x00-\x1f\x7f]/.test(p)) {
+    throw new Error('Prefix chứa ký tự điều khiển không hợp lệ.');
+  }
+  p = p.replace(/\\/g, '/');
   if (p.includes('..')) {
     throw new Error('Prefix không được chứa "..".');
   }
@@ -168,10 +212,21 @@ export async function signS3Request({
   parsed.searchParams.forEach((v, k) => {
     queryPairs.push([encodeRfc3986(k), encodeRfc3986(v)]);
   });
-  queryPairs.sort((a, b) => (a[0] === b[0] ? a[1].localeCompare(b[1]) : a[0].localeCompare(b[0])));
+  queryPairs.sort((a, b) => {
+    if (a[0] !== b[0]) return a[0] < b[0] ? -1 : 1;
+    if (a[1] !== b[1]) return a[1] < b[1] ? -1 : 1;
+    return 0;
+  });
   const canonicalQuery = queryPairs.map(([k, v]) => `${k}=${v}`).join('&');
 
-  const canonicalUri = encodeS3Path(parsed.pathname);
+  // Avoid double-encoding pathname segments that were already percent-encoded by buildObjectUrl
+  const decodedPath = parsed.pathname
+    .split('/')
+    .map((seg) => {
+      try { return decodeURIComponent(seg); } catch { return seg; }
+    })
+    .join('/');
+  const canonicalUri = encodeS3Path(decodedPath);
   const canonicalRequest = [
     httpMethod,
     canonicalUri,
@@ -217,10 +272,44 @@ function assertCompleteS3Config(cfg) {
 
 function buildObjectUrl(cfg, key) {
   const cleanKey = String(key || '').replace(/^\/+/, '');
-  if (!cleanKey || cleanKey.includes('..')) {
+  if (!cleanKey || cleanKey.includes('..') || cleanKey.includes('\\') || /[\x00-\x1f\x7f]/.test(cleanKey)) {
     throw new Error('Tên object backup không hợp lệ.');
   }
   return `${cfg.endpoint}/${encodeRfc3986(cfg.bucket)}/${encodeS3Path(cleanKey)}`;
+}
+
+async function readResponseTextLimited(res, maxBytes) {
+  if (!res?.body || typeof res.body.getReader !== 'function') {
+    const txt = await res.text().catch(() => '');
+    if (textEncoder.encode(txt).byteLength > maxBytes) {
+      throw new Error(`Phản hồi R2/S3 vượt quá giới hạn ${Math.round(maxBytes / 1024)} KB.`);
+    }
+    return txt;
+  }
+  const reader = res.body.getReader();
+  const chunks = [];
+  let total = 0;
+  try {
+    while (true) {
+      const { done, value } = await reader.read();
+      if (done) break;
+      total += value.byteLength;
+      if (total > maxBytes) {
+        try { await reader.cancel(); } catch {}
+        throw new Error(`Phản hồi R2/S3 vượt quá giới hạn ${Math.round(maxBytes / 1024)} KB.`);
+      }
+      chunks.push(value);
+    }
+  } finally {
+    try { reader.releaseLock(); } catch {}
+  }
+  const out = new Uint8Array(total);
+  let offset = 0;
+  for (const c of chunks) {
+    out.set(c, offset);
+    offset += c.byteLength;
+  }
+  return new TextDecoder().decode(out);
 }
 
 function decodeXmlEntities(str) {
@@ -232,17 +321,22 @@ function decodeXmlEntities(str) {
     .replace(/&apos;/g, "'");
 }
 
+const MAX_S3_XML_BYTES = 2 * 1024 * 1024;
+const MAX_S3_GET_BYTES = 12 * 1024 * 1024;
+const MAX_S3_LIST_ITEMS = 1000;
+
 export function parseS3ListXml(xmlText) {
-  const text = String(xmlText || '');
+  const text = String(xmlText || '').slice(0, MAX_S3_XML_BYTES);
   const items = [];
   const blockRegex = /<Contents>([\s\S]*?)<\/Contents>/gi;
   let match;
-  while ((match = blockRegex.exec(text)) !== null) {
+  while ((match = blockRegex.exec(text)) !== null && items.length < MAX_S3_LIST_ITEMS) {
     const block = match[1];
-    const keyMatch = block.match(/<Key>([\s\S]*?)<\/Key>/i);
-    const modMatch = block.match(/<LastModified>([\s\S]*?)<\/LastModified>/i);
+    if (block.length > 8192) continue;
+    const keyMatch = block.match(/<Key>([^<]*)<\/Key>/i);
+    const modMatch = block.match(/<LastModified>([^<]*)<\/LastModified>/i);
     const sizeMatch = block.match(/<Size>(\d+)<\/Size>/i);
-    const etagMatch = block.match(/<ETag>([\s\S]*?)<\/ETag>/i);
+    const etagMatch = block.match(/<ETag>([^<]*)<\/ETag>/i);
     if (!keyMatch) continue;
     const key = decodeXmlEntities(keyMatch[1].trim());
     const lastModified = modMatch ? decodeXmlEntities(modMatch[1].trim()) : '';
@@ -283,11 +377,14 @@ export async function s3PutObject(cfg, key, body, contentType = 'application/jso
     method: 'PUT',
     headers,
     body: bodyBytes,
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
+  }
   if (!res.ok) {
-    const preview = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200);
-    throw new Error(`Upload R2/S3 thất bại (HTTP ${res.status})${preview ? ': ' + preview : ''}`);
+    throw new Error(`Upload R2/S3 thất bại (HTTP ${res.status}).`);
   }
   return { ok: true, key, size: bodyBytes.byteLength };
 }
@@ -306,13 +403,16 @@ export async function s3GetObject(cfg, key, timeoutMs = 20000) {
   const res = await fetch(url, {
     method: 'GET',
     headers,
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
   });
-  if (!res.ok) {
-    const preview = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200);
-    throw new Error(`Tải bản sao lưu từ R2/S3 thất bại (HTTP ${res.status})${preview ? ': ' + preview : ''}`);
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
   }
-  return await res.text();
+  if (!res.ok) {
+    throw new Error(`Tải bản sao lưu từ R2/S3 thất bại (HTTP ${res.status}).`);
+  }
+  return await readResponseTextLimited(res, MAX_S3_GET_BYTES);
 }
 
 export async function s3DeleteObject(cfg, key, timeoutMs = 15000) {
@@ -329,11 +429,14 @@ export async function s3DeleteObject(cfg, key, timeoutMs = 15000) {
   const res = await fetch(url, {
     method: 'DELETE',
     headers,
+    redirect: 'manual',
     signal: AbortSignal.timeout(timeoutMs),
   });
+  if (res.status >= 300 && res.status < 400) {
+    throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
+  }
   if (!res.ok && res.status !== 204 && res.status !== 404) {
-    const preview = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200);
-    throw new Error(`Xóa bản sao lưu trên R2/S3 thất bại (HTTP ${res.status})${preview ? ': ' + preview : ''}`);
+    throw new Error(`Xóa bản sao lưu trên R2/S3 thất bại (HTTP ${res.status}).`);
   }
   return { ok: true, key };
 }
@@ -341,30 +444,49 @@ export async function s3DeleteObject(cfg, key, timeoutMs = 15000) {
 export async function s3ListObjects(cfg, prefixOverride = undefined, timeoutMs = 15000) {
   assertCompleteS3Config(cfg);
   const prefix = prefixOverride !== undefined ? normalizeS3Prefix(prefixOverride) : normalizeS3Prefix(cfg.prefix || '');
-  const listUrl = new URL(`${cfg.endpoint}/${encodeRfc3986(cfg.bucket)}`);
-  listUrl.searchParams.set('list-type', '2');
-  if (prefix) listUrl.searchParams.set('prefix', prefix);
-  listUrl.searchParams.set('max-keys', '200');
+  const collected = [];
+  let continuationToken = '';
+  for (let page = 0; page < 5; page++) {
+    const listUrl = new URL(`${cfg.endpoint}/${encodeRfc3986(cfg.bucket)}`);
+    listUrl.searchParams.set('list-type', '2');
+    if (prefix) listUrl.searchParams.set('prefix', prefix);
+    listUrl.searchParams.set('max-keys', '200');
+    if (continuationToken) listUrl.searchParams.set('continuation-token', continuationToken);
 
-  const { headers } = await signS3Request({
-    method: 'GET',
-    url: listUrl.toString(),
-    region: cfg.region || 'auto',
-    accessKeyId: cfg.access_key_id,
-    secretAccessKey: cfg.secret_access_key,
-  });
+    const { headers } = await signS3Request({
+      method: 'GET',
+      url: listUrl.toString(),
+      region: cfg.region || 'auto',
+      accessKeyId: cfg.access_key_id,
+      secretAccessKey: cfg.secret_access_key,
+    });
 
-  const res = await fetch(listUrl.toString(), {
-    method: 'GET',
-    headers,
-    signal: AbortSignal.timeout(timeoutMs),
-  });
-  if (!res.ok) {
-    const preview = (await res.text().catch(() => '')).replace(/\s+/g, ' ').trim().slice(0, 200);
-    throw new Error(`Không thể liệt kê bản sao lưu R2/S3 (HTTP ${res.status})${preview ? ': ' + preview : ''}`);
+    const res = await fetch(listUrl.toString(), {
+      method: 'GET',
+      headers,
+      redirect: 'manual',
+      signal: AbortSignal.timeout(timeoutMs),
+    });
+    if (res.status >= 300 && res.status < 400) {
+      throw new Error('R2/S3 endpoint trả về HTTP redirect (bị chặn để chống SSRF).');
+    }
+    if (!res.ok) {
+      throw new Error(`Không thể liệt kê bản sao lưu R2/S3 (HTTP ${res.status}).`);
+    }
+    const xml = await readResponseTextLimited(res, MAX_S3_XML_BYTES);
+    collected.push(...parseS3ListXml(xml));
+    const truncated = /<IsTruncated>\s*true\s*<\/IsTruncated>/i.test(xml);
+    const nextMatch = xml.match(/<NextContinuationToken>([^<]+)<\/NextContinuationToken>/i);
+    if (!truncated || !nextMatch || collected.length >= MAX_S3_LIST_ITEMS) break;
+    continuationToken = decodeXmlEntities(nextMatch[1].trim());
   }
-  const xml = await res.text();
-  return parseS3ListXml(xml);
+  collected.sort((a, b) => {
+    const ta = Date.parse(a.last_modified || '') || 0;
+    const tb = Date.parse(b.last_modified || '') || 0;
+    if (tb !== ta) return tb - ta;
+    return b.key.localeCompare(a.key);
+  });
+  return collected;
 }
 
 export async function enforceS3Retention(cfg, maxBackups = DEFAULT_R2_MAX_BACKUPS) {
@@ -388,14 +510,23 @@ export function normalizeS3ConfigInput(input = {}, existing = {}) {
   const bucketRaw = input?.bucket !== undefined ? String(input.bucket).trim() : String(existing?.bucket || '').trim();
   const bucket = bucketRaw ? normalizeS3Bucket(bucketRaw) : '';
   const region = String(input?.region ?? existing?.region ?? 'auto').trim() || 'auto';
+  if (!/^[a-z0-9-]{1,32}$/i.test(region)) {
+    throw new Error('Region R2/S3 không hợp lệ (1–32 ký tự chữ, số hoặc gạch ngang).');
+  }
   const prefix = normalizeS3Prefix(input?.prefix !== undefined ? input.prefix : (existing?.prefix ?? 'cake-backups/'));
   const accessKeyId = String(input?.access_key_id ?? existing?.access_key_id ?? '').trim();
+  if (accessKeyId && (accessKeyId.length > 128 || /[\s\x00-\x1f\x7f]/.test(accessKeyId))) {
+    throw new Error('Access Key ID R2/S3 không hợp lệ.');
+  }
 
   const newSecret = input?.secret_access_key !== undefined ? String(input.secret_access_key).trim() : '';
   const secretAccessKey = newSecret || String(existing?.secret_access_key || '').trim();
 
   const newBackupPwd = input?.backup_password !== undefined ? String(input.backup_password).trim() : '';
   const backupPassword = newBackupPwd || String(existing?.backup_password || '').trim();
+  if (backupPassword.length > 256) {
+    throw new Error('Mật khẩu mã hóa bản sao lưu R2/S3 không được vượt quá 256 ký tự.');
+  }
 
   const rawMax = input?.max_backups !== undefined ? Number(input.max_backups) : Number(existing?.max_backups || DEFAULT_R2_MAX_BACKUPS);
   const maxBackups = Math.max(1, Math.min(100, Number.isFinite(rawMax) ? Math.trunc(rawMax) : DEFAULT_R2_MAX_BACKUPS));

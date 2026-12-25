@@ -1850,12 +1850,27 @@ test('47) Docker/Local server.mjs: D1 SQLite shim & buildRequestUrl tương thí
   );
   assert.equal(
     buildRequestUrl(
-      { url: '/s/quy-demo', headers: { host: '127.0.0.1:8787', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'cake.example.com' } },
+      { url: '/s/quy-demo', headers: { host: '127.0.0.1:8787', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'evil.example.com' } },
       '',
       8787
     ),
-    'https://cake.example.com/s/quy-demo'
+    'http://127.0.0.1:8787/s/quy-demo'
   );
+  const prevTrustProxy = process.env.TRUST_PROXY;
+  process.env.TRUST_PROXY = '1';
+  try {
+    assert.equal(
+      buildRequestUrl(
+        { url: '/s/quy-demo', headers: { host: '127.0.0.1:8787', 'x-forwarded-proto': 'https', 'x-forwarded-host': 'cake.example.com' } },
+        '',
+        8787
+      ),
+      'https://cake.example.com/s/quy-demo'
+    );
+  } finally {
+    if (prevTrustProxy === undefined) delete process.env.TRUST_PROXY;
+    else process.env.TRUST_PROXY = prevTrustProxy;
+  }
   assert.equal(
     buildRequestUrl({ url: '/?tab=logs', headers: { host: '127.0.0.1:8787' } }, 'https://public.example.com/', 8787),
     'https://public.example.com/?tab=logs'
@@ -3987,3 +4002,61 @@ test('91) Pentest: logout/timeout đóng sạch 11 modal & xóa dữ liệu nh�
   }), env, { waitUntil: () => {} });
   assert.equal(lockedRes.status, 429);
 });
+
+test('92) Vá pentest toàn diện (giữ nguyên H6–H10): S3 IPv6 SSRF, decodeCbor bounds, parseCsvImport, NaN filter, esc() & logout cleanup', async () => {
+  const { validateS3Endpoint, normalizeS3Bucket, normalizeS3Prefix } = await import('../src/db/s3.js');
+  const { decodeCbor } = await import('../src/auth/webauthn.js');
+  const { parseCsvImport } = await import('../src/cake/parser.js');
+  const { shouldNotifyTx } = await import('../src/cron/scanner.js');
+  const { renderAppHtml } = await import('../src/ui/page.js');
+
+  // S3 SSRF & bucket/prefix hardening
+  for (const badEndpoint of [
+    'https://localhost./',
+    'https://foo.localhost/',
+    'https://[::]/',
+    'https://[::ffff:127.0.0.1]/',
+    'https://[::ffff:7f00:1]/',
+    'https://[fc00::1]/',
+    'https://[fe80::1]/',
+    'https://metadata.google.internal./',
+  ]) {
+    assert.throws(() => validateS3Endpoint(badEndpoint), `Phải chặn endpoint SSRF: ${badEndpoint}`);
+  }
+  assert.throws(() => normalizeS3Bucket('UPPERCASE-BUCKET'));
+  assert.throws(() => normalizeS3Bucket('bad..bucket'));
+  assert.throws(() => normalizeS3Prefix('abc\x00def'));
+
+  // decodeCbor bounds & nesting depth check
+  assert.throws(() => decodeCbor(new Uint8Array([0x5a, 0xff, 0xff, 0xff, 0xff]))); // huge byte string length
+  const deeplyNested = new Uint8Array(25);
+  deeplyNested.fill(0x81); // array of length 1 repeated 25 times
+  assert.throws(() => decodeCbor(deeplyNested, 16), /depth/i);
+
+  // parseCsvImport maxRows & scientific notation rejection
+  const csv = [
+    'Thời gian,Loại,Số tiền,Đối tác',
+    '24/12/2026 10:00,Thu,1e6,SciAttack',
+    '24/12/2026 10:01,Thu,50000,HopLe1',
+    '24/12/2026 10:02,Thu,60000,HopLe2',
+    '24/12/2026 10:03,Thu,70000,HopLe3',
+  ].join('\n');
+  const parsed = parseCsvImport(csv, { maxRows: 2 });
+  assert.equal(parsed.length, 2);
+  assert.equal(parsed[0].description, 'HopLe1');
+  assert.equal(parsed[1].description, 'HopLe2');
+
+  // shouldNotifyTx rejects NaN amounts
+  assert.equal(shouldNotifyTx({ notify_enabled: 1, notify_type: 'all', min_amount: 10000 }, { txType: 'income', amount: NaN }), false);
+
+  // Frontend hardening checks
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce92' });
+  assert.ok(html.includes('<meta name="referrer" content="no-referrer" />'));
+  assert.ok(html.includes(".replace(/\"/g,'&quot;')"));
+  assert.ok(html.includes(".replace(/'/g,'&#39;')"));
+  assert.ok(html.includes("'share-links-list'"));
+  assert.ok(html.includes('setting-webhook-secret'));
+  assert.ok(html.includes('j.controller?.abort()'));
+  assert.ok(html.includes('const urlHasToken = urlParams.has(\'token\');'));
+});
+

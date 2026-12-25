@@ -231,9 +231,13 @@ export function parseInitialStatementHtml(html, meta = {}) {
 }
 
 async function normalizeTransaction(encodedId, rawTx) {
+  const rawNum = Number(rawTx.amount ?? 0);
+  if (!Number.isFinite(rawNum) || !Number.isSafeInteger(Math.trunc(rawNum))) {
+    throw new Error('Số tiền giao dịch không hợp lệ (NaN/Infinity).');
+  }
   const txHash = await computeTxHash(encodedId, rawTx);
   const parsedTime = parseCakeTime(rawTx.time);
-  const amount = Math.trunc(Number(rawTx.amount ?? 0));
+  const amount = Math.trunc(rawNum);
 
   return {
     txHash,
@@ -627,7 +631,7 @@ function splitCsvLines(text) {
   return rows.filter((r) => r.some((c) => c !== ''));
 }
 
-export function parseCsvImport(csvText) {
+export function parseCsvImport(csvText, { maxRows = 500 } = {}) {
   const rows = splitCsvLines(csvText);
   if (rows.length < 2) {
     throw new Error('File CSV cần có ít nhất 1 dòng tiêu đề và 1 dòng dữ liệu.');
@@ -648,10 +652,14 @@ export function parseCsvImport(csvText) {
   }
 
   const items = [];
+  const cap = Math.max(1, Math.min(5000, Math.trunc(Number(maxRows) || 500)));
   for (let i = 1; i < rows.length; i++) {
+    if (items.length >= cap) break;
     const r = rows[i];
     const rawTime = r[colTime] || '';
-    let amtClean = String(r[colAmount] || '').trim().replace(/[^\d.,-]/g, '');
+    const rawAmtStr = String(r[colAmount] || '').trim();
+    if (!rawTime || !rawAmtStr || /[eE]/.test(rawAmtStr)) continue;
+    let amtClean = rawAmtStr.replace(/[^\d.,-]/g, '');
     if (/\.\d{1,2}$/.test(amtClean) && amtClean.includes(',')) {
       amtClean = amtClean.replace(/,/g, '').replace(/\.\d{1,2}$/, '');
     } else if (/,\d{1,2}$/.test(amtClean) && amtClean.includes('.')) {
@@ -660,10 +668,10 @@ export function parseCsvImport(csvText) {
       amtClean = amtClean.replace(/\.\d{1,2}$/, '');
     }
     const rawAmt = amtClean.replace(/[^\d-]/g, '');
-    if (!rawTime || !rawAmt) continue;
+    if (!rawAmt) continue;
 
     const numAmt = Number.parseInt(rawAmt, 10);
-    if (!Number.isFinite(numAmt) || numAmt === 0) continue;
+    if (!Number.isFinite(numAmt) || !Number.isSafeInteger(numAmt) || numAmt === 0) continue;
 
     const rawType = colType >= 0 ? (r[colType] || '').toLowerCase() : '';
     let txType;

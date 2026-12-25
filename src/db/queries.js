@@ -1621,18 +1621,20 @@ export async function getDailySeriesForChat(db, chatId, startTs, sourceId = null
 }
 
 export async function searchTransactionsForChat(db, chatId, keyword, limit = 10) {
-  const pattern = `%${String(keyword || '').trim().toLowerCase()}%`;
+  const escaped = String(keyword || '').trim().toLowerCase().replace(/[\\%_]/g, '\\$&');
+  const pattern = `%${escaped}%`;
+  const safeLimit = Math.min(100, Math.max(1, Math.trunc(Number(limit) || 10)));
   const { results } = await db
     .prepare(`
       SELECT t.*, s.alias_name AS source_name
       FROM transactions t
       LEFT JOIN cake_sources s ON s.id = t.source_id
       WHERE t.chat_id = ?
-        AND (LOWER(COALESCE(t.description, '')) LIKE ? OR LOWER(COALESCE(t.detail, '')) LIKE ?)
+        AND (LOWER(COALESCE(t.description, '')) LIKE ? ESCAPE '\\' OR LOWER(COALESCE(t.detail, '')) LIKE ? ESCAPE '\\')
       ORDER BY t.tx_timestamp DESC, t.id DESC
       LIMIT ?
     `)
-    .bind(String(chatId), pattern, pattern, limit)
+    .bind(String(chatId), pattern, pattern, safeLimit)
     .all();
   return results || [];
 }
@@ -1676,7 +1678,11 @@ export async function updateSourceWebhookStatus(db, sourceId, statusText) {
 }
 
 export async function deleteSetting(db, key) {
-  await db.prepare(`DELETE FROM app_settings WHERE key = ?`).bind(String(key)).run();
+  const k = String(key);
+  await db.prepare(`DELETE FROM app_settings WHERE key = ?`).bind(k).run();
+  if (HOT_SETTING_KEYS.has(k)) {
+    clearHotSettingsCache(k, db);
+  }
 }
 
 export async function getSetting(db, key) {
@@ -2289,15 +2295,12 @@ export async function saveWebAuthnChallenge(db, { challenge, purpose, ttlSeconds
 export async function consumeWebAuthnChallenge(db, challenge, expectedPurpose) {
   if (!db || !challenge) return false;
   const nowSec = Math.floor(Date.now() / 1000);
-  const row = await db
-    .prepare(`SELECT challenge, purpose, expires_at FROM webauthn_challenges WHERE challenge = ?`)
-    .bind(String(challenge))
-    .first();
-  if (!row) return false;
-  await db.prepare(`DELETE FROM webauthn_challenges WHERE challenge = ?`).bind(String(challenge)).run().catch(() => {});
-  if (row.purpose !== expectedPurpose) return false;
-  if (Number(row.expires_at) <= nowSec) return false;
-  return true;
+  const delStmt = db
+    .prepare(`DELETE FROM webauthn_challenges WHERE challenge = ? AND purpose = ? AND expires_at > ? RETURNING challenge`)
+    .bind(String(challenge), String(expectedPurpose || ''), nowSec);
+  const deletedRow = await delStmt.first();
+  if (deletedRow) return true;
+  return false;
 }
 
 export async function listAdminPasskeys(db) {
@@ -2340,9 +2343,10 @@ export async function createAdminPasskey(db, { id, name, rpId, publicKeyJwk, alg
 
 export async function touchAdminPasskey(db, id, newSignCount) {
   const nowSec = Math.floor(Date.now() / 1000);
+  const sc = Number.isFinite(Number(newSignCount)) && Number(newSignCount) >= 0 ? Math.trunc(Number(newSignCount)) : 0;
   return await db
-    .prepare(`UPDATE admin_passkeys SET sign_count = ?, last_used_at = ? WHERE id = ?`)
-    .bind(Number(newSignCount || 0), nowSec, String(id))
+    .prepare(`UPDATE admin_passkeys SET sign_count = CASE WHEN ? > sign_count THEN ? ELSE sign_count END, last_used_at = ? WHERE id = ?`)
+    .bind(sc, sc, nowSec, String(id))
     .run();
 }
 
@@ -2763,20 +2767,25 @@ export async function updateBotUser(db, chatId, { isBlocked, note, maxSources, m
   }
   if (note !== undefined) {
     fields.push('note = ?');
-    params.push(note === null ? null : String(note));
+    params.push(note === null ? null : String(note).slice(0, 500));
   }
   if (maxSources !== undefined) {
     fields.push('max_sources = ?');
     if (maxSources === null || maxSources === '') params.push(null);
     else {
       const n = Number(maxSources);
-      params.push(n <= 0 ? -1 : Math.trunc(n));
+      if (!Number.isFinite(n)) params.push(null);
+      else params.push(n <= 0 ? -1 : Math.min(1000, Math.trunc(n)));
     }
   }
   if (minScanInterval !== undefined) {
     fields.push('min_scan_interval = ?');
     if (minScanInterval === null || minScanInterval === '') params.push(null);
-    else params.push(Math.max(1, Math.min(1440, Math.trunc(Number(minScanInterval)))));
+    else {
+      const n = Number(minScanInterval);
+      if (!Number.isFinite(n)) params.push(null);
+      else params.push(Math.max(1, Math.min(1440, Math.trunc(n))));
+    }
   }
   if (!fields.length) return await db.prepare(`SELECT * FROM bot_users WHERE chat_id = ?`).bind(String(chatId)).first();
   params.push(String(chatId));

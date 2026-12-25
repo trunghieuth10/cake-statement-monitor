@@ -53,22 +53,30 @@ export function parseDeviceLabel(userAgent = '') {
 }
 
 // Minimal CBOR decoder for WebAuthn attestationObject & COSE_Key
-export function decodeCbor(bytes) {
+export function decodeCbor(bytes, maxDepth = 16) {
   const data = bytes instanceof Uint8Array ? bytes : new Uint8Array(bytes);
   let offset = 0;
+
+  function ensureAvailable(n) {
+    if (!Number.isInteger(n) || n < 0 || offset + n > data.length) {
+      throw new Error('CBOR length exceeds buffer bounds');
+    }
+  }
 
   function readLength(ai) {
     if (ai < 24) return ai;
     if (ai === 24) {
-      const v = data[offset++];
-      return v;
+      ensureAvailable(1);
+      return data[offset++];
     }
     if (ai === 25) {
+      ensureAvailable(2);
       const v = (data[offset] << 8) | data[offset + 1];
       offset += 2;
       return v;
     }
     if (ai === 26) {
+      ensureAvailable(4);
       const v =
         ((data[offset] << 24) >>> 0) +
         (data[offset + 1] << 16) +
@@ -80,7 +88,8 @@ export function decodeCbor(bytes) {
     throw new Error(`Unsupported CBOR length info: ${ai}`);
   }
 
-  function readValue() {
+  function readValue(depth = 0) {
+    if (depth > maxDepth) throw new Error('CBOR nesting depth exceeded');
     if (offset >= data.length) throw new Error('Unexpected end of CBOR data');
     const initial = data[offset++];
     const major = initial >> 5;
@@ -94,35 +103,39 @@ export function decodeCbor(bytes) {
     }
     if (major === 2) {
       const len = readLength(ai);
+      ensureAvailable(len);
       const out = data.slice(offset, offset + len);
       offset += len;
       return out;
     }
     if (major === 3) {
       const len = readLength(ai);
+      ensureAvailable(len);
       const out = textDecoder.decode(data.slice(offset, offset + len));
       offset += len;
       return out;
     }
     if (major === 4) {
       const len = readLength(ai);
+      if (len > data.length - offset) throw new Error('CBOR array length exceeds buffer');
       const arr = [];
-      for (let i = 0; i < len; i++) arr.push(readValue());
+      for (let i = 0; i < len; i++) arr.push(readValue(depth + 1));
       return arr;
     }
     if (major === 5) {
       const len = readLength(ai);
+      if (len > data.length - offset) throw new Error('CBOR map length exceeds buffer');
       const map = new Map();
       for (let i = 0; i < len; i++) {
-        const k = readValue();
-        const v = readValue();
+        const k = readValue(depth + 1);
+        const v = readValue(depth + 1);
         map.set(k, v);
       }
       return map;
     }
     if (major === 6) {
       readLength(ai); // tag
-      return readValue();
+      return readValue(depth + 1);
     }
     if (major === 7) {
       if (ai === 20) return false;
@@ -133,7 +146,7 @@ export function decodeCbor(bytes) {
     throw new Error(`Unsupported CBOR major type: ${major}`);
   }
 
-  const value = readValue();
+  const value = readValue(0);
   return { value, bytesRead: offset };
 }
 

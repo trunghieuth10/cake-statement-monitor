@@ -17,17 +17,21 @@ export function renderAppHtml(initialContext = {}) {
   const nonceAttr = cspNonce ? ` nonce="${cspNonce}"` : '';
   const rawAppName = String(initialContext?.appName || '').trim() || DEFAULT_APP_NAME;
   const safeAppName = escapeHtmlAttr(rawAppName);
-  const safeInitialJson = JSON.stringify({ ...initialContext, appName: rawAppName }).replace(/</g, '\\u003c');
+  const safeInitialJson = JSON.stringify({ ...initialContext, appName: rawAppName })
+    .replace(/</g, '\\u003c')
+    .replace(/\u2028/g, '\\u2028')
+    .replace(/\u2029/g, '\\u2029');
 
   return `<!DOCTYPE html>
 <html lang="vi">
 <head>
   <meta charset="UTF-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0" />
+  <meta name="referrer" content="no-referrer" />
   <title>${safeAppName}</title>
-  <style>${APP_CSS}</style>
-  <script src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" integrity="sha384-NrKB+u6Ts6AtkIhwPixiKTzgSKNblyhlk0Sohlgar9UHUBzai/sgnNNWWd291xqt" crossorigin="anonymous" defer></script>
-  <style>
+  <style${nonceAttr}>${APP_CSS}</style>
+  <script${nonceAttr} src="https://cdn.jsdelivr.net/npm/chart.js@4.4.4/dist/chart.umd.min.js" integrity="sha384-NrKB+u6Ts6AtkIhwPixiKTzgSKNblyhlk0Sohlgar9UHUBzai/sgnNNWWd291xqt" crossorigin="anonymous" defer></script>
+  <style${nonceAttr}>
     body { font-family: -apple-system, BlinkMacSystemFont, 'Segoe UI', Roboto, 'Helvetica Neue', Arial, sans-serif; }
     .tabular-nums { font-variant-numeric: tabular-nums; }
   </style>
@@ -1732,7 +1736,8 @@ export function renderAppHtml(initialContext = {}) {
   <script${nonceAttr}>
     const INITIAL_CONTEXT = ${safeInitialJson};
     const urlParams = new URLSearchParams(window.location.search);
-    let TOKEN = urlParams.get('token') || INITIAL_CONTEXT.token || sessionStorage.getItem('cake_token') || '';
+    const urlHasToken = urlParams.has('token');
+    let TOKEN = INITIAL_CONTEXT.token || sessionStorage.getItem('cake_token') || '';
     let ROLE = INITIAL_CONTEXT.role || sessionStorage.getItem('cake_role') || 'chat';
     let AUTH_METHOD = INITIAL_CONTEXT.authMethod || sessionStorage.getItem('cake_auth_method') || '';
     let CHAT_ID = INITIAL_CONTEXT.chatId || sessionStorage.getItem('cake_chat_id') || '';
@@ -1740,7 +1745,7 @@ export function renderAppHtml(initialContext = {}) {
     let CHAT_TYPE = INITIAL_CONTEXT.chatType || sessionStorage.getItem('cake_chat_type') || 'private';
     let LOCKED_SOURCE_ID = INITIAL_CONTEXT.lockedSourceId || sessionStorage.getItem('cake_locked_source') || 'all';
 
-    if (urlParams.get('token') && INITIAL_CONTEXT.token) {
+    if (urlHasToken && INITIAL_CONTEXT.token) {
       sessionStorage.setItem('cake_token', TOKEN);
       sessionStorage.setItem('cake_role', ROLE);
       sessionStorage.setItem('cake_auth_method', AUTH_METHOD);
@@ -1748,6 +1753,8 @@ export function renderAppHtml(initialContext = {}) {
       sessionStorage.setItem('cake_title', CHAT_TITLE);
       sessionStorage.setItem('cake_chat_type', CHAT_TYPE);
       sessionStorage.setItem('cake_locked_source', LOCKED_SOURCE_ID);
+    }
+    if (urlHasToken) {
       window.history.replaceState({}, document.title, window.location.pathname);
     }
 
@@ -1800,7 +1807,12 @@ export function renderAppHtml(initialContext = {}) {
     }
 
     function esc(s) {
-      return String(s ?? '').replace(/&/g,'&amp;').replace(/</g,'&lt;').replace(/>/g,'&gt;');
+      return String(s ?? '')
+        .replace(/&/g,'&amp;')
+        .replace(/</g,'&lt;')
+        .replace(/>/g,'&gt;')
+        .replace(/"/g,'&quot;')
+        .replace(/'/g,'&#39;');
     }
 
     function toast(msg, isError = false) {
@@ -2227,21 +2239,51 @@ export function renderAppHtml(initialContext = {}) {
     }
 
     function clearSensitiveUiState() {
+      // Abort running background jobs on logout/timeout
+      if (Array.isArray(state.jobs)) {
+        state.jobs.forEach((j) => {
+          try { j.aborted = true; j.controller?.abort(); } catch {}
+        });
+      }
+      state.jobs = [];
+      state.jobWorkerActive = false;
       state.transactions = [];
       state.sources = [];
       state.selectedTxIds = new Set();
       state.analytics = null;
+      state.adminSettings = null;
+      state.botUsers = [];
+      state.shareLinks = [];
+      state.jobLogPayloads = {};
+      state.activeJobLogDetail = null;
+      state.resendIds = [];
+      state.lastResendRetryIds = [];
+      state.lastResendRetryOpts = null;
       state.txTotal = 0;
       state.txLoadingMore = false;
       state.tabLoaded = {};
+      ['cashflowChart', 'partnersChart', 'fundChart'].forEach((k) => {
+        try { if (state[k]) state[k].destroy(); } catch {}
+        state[k] = null;
+      });
       ['my-password-form', 'change-password-form'].forEach((id) => {
         document.getElementById(id)?.reset();
       });
-      ['backup-password', 'r2-secret-access-key', 'my-pw-current', 'my-pw-new', 'my-pw-confirm', 'pw-current', 'pw-new'].forEach((id) => {
+      [
+        'backup-password', 'restore-password', 'r2-backup-password', 'r2-secret-access-key',
+        'setting-webhook-secret', 'setting-tele-bot-token', 'setting-cf-waf-rule',
+        'my-pw-current', 'my-pw-new', 'my-pw-confirm',
+        'pw-current', 'pw-new', 'pw-confirm', 'login-password', 'share-url-output',
+      ].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.value = '';
       });
-      ['tx-tbody', 'tx-mobile-list', 'my-sessions-list', 'admin-sessions-tbody', 'share-list', 'admin-passkeys-list'].forEach((id) => {
+      [
+        'tx-tbody', 'tx-mobile-list', 'my-sessions-list', 'admin-sessions-tbody',
+        'share-links-list', 'admin-passkeys-list', 'sources-list', 'bot-users-list',
+        'admin-logs-tbody', 'admin-logs-mobile-list', 'r2-backup-list',
+        'resend-progress-log', 'job-list', 'job-log-detail-list',
+      ].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.innerHTML = '';
       });
@@ -2522,7 +2564,7 @@ export function renderAppHtml(initialContext = {}) {
       if (!s) return;
       document.getElementById('edit-fund-id').value = String(s.id);
       document.getElementById('edit-fund-modal-title').textContent = 'Chỉnh sửa quỹ #' + (s.code || s.job_no || s.id) + ' — ' + (s.alias_name || s.encoded_id);
-      document.getElementById('edit-fund-url').value = s.source_url || (s.encoded_id ? ('https://statement.cake.vn/view?encoded_id=' + s.encoded_id) : '');
+      document.getElementById('edit-fund-url').value = s.source_url || (s.encoded_id ? ('https://statement.cake.vn/view?encoded_id=' + encodeURIComponent(s.encoded_id)) : '');
       document.getElementById('edit-fund-name').value = s.alias_name || '';
       const errAlert = document.getElementById('edit-fund-error-alert');
       const errCnt = Number(s.consecutive_errors || 0);
@@ -3298,7 +3340,7 @@ export function renderAppHtml(initialContext = {}) {
       if (!rawUrl) return '';
       try {
         const u = new URL(rawUrl);
-        if (u.hostname.toLowerCase() !== 'statement.cake.vn') return '';
+        if (u.protocol !== 'https:' || u.hostname.toLowerCase() !== 'statement.cake.vn') return '';
         const eid = (u.searchParams.get('encoded_id') || '').trim();
         return /^[A-Za-z0-9_-]{8,128}$/.test(eid) ? eid : '';
       } catch {
@@ -4492,9 +4534,14 @@ export function renderAppHtml(initialContext = {}) {
     }
 
     window.copyShareUrl = async (encUrl) => {
-      const url = decodeURIComponent(encUrl);
-      await navigator.clipboard.writeText(url).catch(() => {});
-      toast('Đã copy link chia sẻ!');
+      let url = '';
+      try { url = decodeURIComponent(encUrl); } catch { toast('Liên kết không hợp lệ.', true); return; }
+      try {
+        await navigator.clipboard.writeText(url);
+        toast('Đã copy link chia sẻ!');
+      } catch {
+        toast('Không thể copy tự động trên trình duyệt này.', true);
+      }
     };
 
     let editingAliasShareId = '';

@@ -492,6 +492,10 @@ async function verifyActiveToken(token, env, request = null) {
         if (!linkRow || Number(linkRow.revoked) === 1) {
           return { valid: false, error: 'Liên kết chia sẻ đã bị thu hồi.' };
         }
+        const expAt = Number(linkRow.expires_at || 0);
+        if (expAt > 0 && expAt <= Math.floor(Date.now() / 1000)) {
+          return { valid: false, error: 'Liên kết chia sẻ đã hết hạn.' };
+        }
       }
       return verified;
     }
@@ -555,7 +559,7 @@ async function addAndSyncSource(env, chatId, rawUrlOrId, meta = {}) {
   const g = preview.groupInfo || {};
 
   const masterSecret = await getOrInitAuthSecret(env);
-  const internalBindings = meta.webhookUrl !== undefined ? await getInternalWebhookBindings(env.DB, env) : [];
+  const internalBindings = (meta.isAdmin && meta.webhookUrl !== undefined) ? await getInternalWebhookBindings(env.DB, env) : [];
   const normWhHeaders = meta.webhookHeaders !== undefined ? normalizeWebhookHeaders(meta.webhookHeaders) : undefined;
   const encWhHeaders = normWhHeaders ? await encryptSecret(normWhHeaders, masterSecret) : normWhHeaders;
   const source = await upsertCakeSource(env.DB, {
@@ -1202,9 +1206,10 @@ export default {
         const botToken = await getTelegramBotToken(env);
         if (botToken) {
           const synced = await getSetting(env.DB, 'telegram_webhook_synced');
-          if (synced !== '1') {
+          const allowedDomain = await getAllowedDomain(env.DB);
+          if (synced !== '1' && allowedDomain) {
             const whSecret = await getOrInitWebhookSecret(env);
-            ctx.waitUntil(syncTelegramWebhook(env, url.origin, whSecret).catch(() => {}));
+            ctx.waitUntil(syncTelegramWebhook(env, `https://${allowedDomain}`, whSecret).catch(() => {}));
           }
         }
       }
@@ -1659,7 +1664,9 @@ export default {
       const shareAliasMatch = pathname.match(/^\/api\/shares\/([^/]+)\/alias$/);
       if (shareAliasMatch && (request.method === 'PATCH' || request.method === 'PUT' || request.method === 'POST')) {
         if (isViewer) return json({ error: 'Không có quyền chỉnh sửa alias link chia sẻ.' }, 403);
-        const shareId = decodeURIComponent(shareAliasMatch[1]);
+        let shareId = '';
+        try { shareId = decodeURIComponent(shareAliasMatch[1]).trim(); } catch { return json({ error: 'ID liên kết chia sẻ không hợp lệ.' }, 400); }
+        if (!shareId || shareId.length > 128) return json({ error: 'ID liên kết chia sẻ không hợp lệ.' }, 400);
         try {
           const body = await request.json().catch(() => ({}));
           const updated = await updateShareLinkAlias(env.DB, shareId, body?.alias, {
@@ -1682,7 +1689,9 @@ export default {
       const shareAnnounceMatch = pathname.match(/^\/api\/shares\/([^/]+)\/announce$/);
       if (shareAnnounceMatch && request.method === 'POST') {
         if (isViewer) return json({ error: 'Không có quyền gửi thông báo link chia sẻ.' }, 403);
-        const shareId = decodeURIComponent(shareAnnounceMatch[1]);
+        let shareId = '';
+        try { shareId = decodeURIComponent(shareAnnounceMatch[1]).trim(); } catch { return json({ error: 'ID liên kết chia sẻ không hợp lệ.' }, 400); }
+        if (!shareId || shareId.length > 128) return json({ error: 'ID liên kết chia sẻ không hợp lệ.' }, 400);
         try {
           const share = await getShareLinkById(env.DB, shareId);
           if (!share) return json({ error: 'Không tìm thấy link chia sẻ.' }, 404);
@@ -1791,7 +1800,9 @@ export default {
       const shareDelMatch = pathname.match(/^\/api\/shares\/([^/]+)$/);
       if (shareDelMatch && request.method === 'DELETE') {
         if (isViewer) return json({ error: 'Không có quyền thu hồi/xóa link chia sẻ.' }, 403);
-        const shareId = decodeURIComponent(shareDelMatch[1]);
+        let shareId = '';
+        try { shareId = decodeURIComponent(shareDelMatch[1]).trim(); } catch { return json({ error: 'ID liên kết chia sẻ không hợp lệ.' }, 400); }
+        if (!shareId || shareId.length > 128) return json({ error: 'ID liên kết chia sẻ không hợp lệ.' }, 400);
         const permanent = url.searchParams.get('permanent') === '1' || url.searchParams.get('permanent') === 'true';
         const ok = permanent
           ? await deleteShareLinkById(env.DB, shareId, { isAdmin, chatId: auth.chat_id })
@@ -1867,7 +1878,14 @@ export default {
         try {
           const body = await request.json().catch(() => ({}));
           const existing = await loadR2S3Config(env);
-          const testCfg = body && Object.keys(body).length > 0
+          const hasOverride = body && Object.keys(body).length > 0;
+          if (hasOverride && body.endpoint && existing?.endpoint) {
+            const candidateEndpoint = validateS3Endpoint(body.endpoint);
+            if (candidateEndpoint !== existing.endpoint && !String(body.secret_access_key || '').trim()) {
+              return json({ error: 'Khi đổi Endpoint R2/S3, vui lòng nhập lại Secret Access Key.' }, 400);
+            }
+          }
+          const testCfg = hasOverride
             ? normalizeS3ConfigInput({ ...body, enabled: false }, existing)
             : existing;
           const items = await s3ListObjects(testCfg);
@@ -2394,7 +2412,9 @@ export default {
       if (botUserMsgMatch && request.method === 'POST') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền gửi tin nhắn.' }, 403);
         try {
-          const targetChatId = decodeURIComponent(botUserMsgMatch[1]);
+          let targetChatId = '';
+          try { targetChatId = decodeURIComponent(botUserMsgMatch[1]).trim(); } catch { return json({ error: 'Chat ID không hợp lệ.' }, 400); }
+          if (!targetChatId || targetChatId.length > 64) return json({ error: 'Chat ID không hợp lệ.' }, 400);
           const body = await request.json();
           const text = String(body?.text || '').trim();
           if (!text) return json({ error: 'Nội dung tin nhắn không được để trống.' }, 400);
@@ -2407,7 +2427,9 @@ export default {
 
       const botUserMatch = pathname.match(/^\/api\/admin\/bot-users\/([^/]+)$/);
       if (botUserMatch) {
-        const targetChatId = decodeURIComponent(botUserMatch[1]);
+        let targetChatId = '';
+        try { targetChatId = decodeURIComponent(botUserMatch[1]).trim(); } catch { return json({ error: 'Chat ID không hợp lệ.' }, 400); }
+        if (!targetChatId || targetChatId.length > 64) return json({ error: 'Chat ID không hợp lệ.' }, 400);
         if (request.method === 'PATCH') {
           if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cập nhật user bot.' }, 403);
           try {
@@ -2554,7 +2576,9 @@ export default {
       const passkeyDelMatch = pathname.match(/^\/api\/admin\/passkeys\/([^/]+)$/);
       if (passkeyDelMatch && request.method === 'DELETE') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền xóa Passkey.' }, 403);
-        const pkId = decodeURIComponent(passkeyDelMatch[1]);
+        let pkId = '';
+        try { pkId = decodeURIComponent(passkeyDelMatch[1]).trim(); } catch { return json({ error: 'ID passkey không hợp lệ.' }, 400); }
+        if (!pkId || pkId.length > 256) return json({ error: 'ID passkey không hợp lệ.' }, 400);
         await deleteAdminPasskey(env.DB, pkId);
         return json({ ok: true });
       }
@@ -2773,7 +2797,7 @@ export default {
           let updated;
           try {
             const masterSecPatch = await getOrInitAuthSecret(env);
-            const internalBindingsPatch = body.webhook_url !== undefined ? await getInternalWebhookBindings(env.DB, env) : [];
+            const internalBindingsPatch = (isAdmin && body.webhook_url !== undefined) ? await getInternalWebhookBindings(env.DB, env) : [];
             let encPatchWebhookHeaders = undefined;
             if (body.webhook_headers !== undefined) {
               const normWh = normalizeWebhookHeaders(body.webhook_headers);
@@ -2850,7 +2874,7 @@ export default {
         if (!source) return json({ error: 'Không tìm thấy quỹ.' }, 404);
         const body = await request.json().catch(() => ({}));
         try {
-          const internalBindingsTest = await getInternalWebhookBindings(env.DB, env);
+          const internalBindingsTest = isAdmin ? await getInternalWebhookBindings(env.DB, env) : [];
           const testUrl = body.webhook_url !== undefined
             ? normalizeWebhookUrl(body.webhook_url, { allowedInternalHosts: internalBindingsTest })
             : source.webhook_url;

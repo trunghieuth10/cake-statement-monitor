@@ -464,7 +464,8 @@ export async function handleExportCsv(request, env, auth) {
        FROM transactions t
        LEFT JOIN cake_sources s ON s.id = t.source_id
        WHERE ${whereSql}
-       ORDER BY t.tx_timestamp DESC, t.id DESC`
+       ORDER BY t.tx_timestamp DESC, t.id DESC
+       LIMIT 25000`
     )
       .bind(...params)
       .all();

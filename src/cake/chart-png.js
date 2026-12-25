@@ -286,9 +286,13 @@ export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
   const plotW = 632;
   const plotH = 248;
 
+  const safePos = (v) => {
+    const n = Number(v || 0);
+    return Number.isFinite(n) && n > 0 ? n : 0;
+  };
   const maxVal = Math.max(
     1000,
-    ...items.map((d) => Math.max(Number(d.income || 0), Number(d.expense || 0)))
+    ...items.map((d) => Math.max(safePos(d.income), safePos(d.expense)))
   );
 
   // Horizontal grid lines + Y labels
@@ -311,8 +315,8 @@ export function renderBarChartPng(dailySeries = [], title = 'CAKE THU CHI') {
 
   items.forEach((d, idx) => {
     const centerX = plotX + idx * slotW + slotW / 2;
-    const incH = Math.round((Number(d.income || 0) / maxVal) * plotH);
-    const expH = Math.round((Number(d.expense || 0) / maxVal) * plotH);
+    const incH = Math.round((safePos(d.income) / maxVal) * plotH);
+    const expH = Math.round((safePos(d.expense) / maxVal) * plotH);
 
     if (incH > 0) {
       fillRect(rgb, width, height, centerX - barW - gap / 2, plotY + plotH - incH, barW, incH, INCOME_COLOR);
