@@ -698,6 +698,83 @@ export function normalizeAllowedDomainsStr(raw) {
   return parseAllowedDomains(raw).join(', ');
 }
 
+export function normalizePublicUrl(raw) {
+  const s = String(raw ?? '').trim();
+  if (!s) return '';
+  if (s.length > 255) {
+    throw new Error('Public URL tối đa 255 ký tự.');
+  }
+  if (/[\x00-\x1f\x7f\s]/.test(s)) {
+    throw new Error('Public URL không được chứa khoảng trắng hoặc ký tự điều khiển.');
+  }
+  let candidate = s;
+  if (!/^https?:\/\//i.test(candidate)) {
+    const colonIdx = candidate.indexOf(':');
+    const slashIdx = candidate.indexOf('/');
+    const hasScheme = colonIdx > 0 && (slashIdx === -1 || colonIdx < slashIdx) && !/^(?:\[[^\]]+\]|[a-z0-9.-]+):\d+(?:\/|$)/i.test(candidate);
+    if (hasScheme) {
+      throw new Error('Public URL chỉ hỗ trợ giao thức http:// hoặc https://.');
+    }
+    candidate = `https://${candidate}`;
+  }
+  let parsed;
+  try {
+    parsed = new URL(candidate);
+  } catch {
+    throw new Error('Public URL không đúng định dạng (ví dụ: https://cake.example.com).');
+  }
+  if (parsed.protocol !== 'https:' && parsed.protocol !== 'http:') {
+    throw new Error('Public URL chỉ hỗ trợ giao thức http:// hoặc https://.');
+  }
+  if (parsed.username || parsed.password) {
+    throw new Error('Public URL không được chứa thông tin đăng nhập (user:pass@).');
+  }
+  if (!parsed.hostname || !/^[a-z0-9.\[\]:-]+$/i.test(parsed.hostname) || parsed.hostname.includes('..')) {
+    throw new Error('Tên miền trong Public URL không hợp lệ.');
+  }
+  return parsed.origin;
+}
+
+function normalizePublicUrlSafe(raw) {
+  try {
+    return normalizePublicUrl(raw);
+  } catch {
+    return '';
+  }
+}
+
+async function getConfiguredPublicUrl(env) {
+  const dbRaw = env?.DB ? await getSetting(env.DB, 'public_url').catch(() => '') : '';
+  const dbPublicUrl = normalizePublicUrlSafe(dbRaw);
+  const envPublicUrl = normalizePublicUrlSafe(env?.PUBLIC_URL || '');
+  return {
+    dbPublicUrl,
+    envPublicUrl,
+    configuredPublicUrl: dbPublicUrl || envPublicUrl,
+  };
+}
+
+async function resolveEffectiveOrigin(env, url, { allowSecondaryHttps = false } = {}) {
+  const { dbPublicUrl, envPublicUrl, configuredPublicUrl } = await getConfiguredPublicUrl(env);
+  if (!configuredPublicUrl) return url.origin;
+  if (allowSecondaryHttps && url.protocol === 'https:') {
+    if (!dbPublicUrl) return url.origin;
+    const reqHost = url.host.toLowerCase();
+    const cfgHost = new URL(configuredPublicUrl).host.toLowerCase();
+    const envHost = envPublicUrl ? new URL(envPublicUrl).host.toLowerCase() : '';
+    if (reqHost !== cfgHost && (!envHost || reqHost !== envHost)) {
+      return url.origin;
+    }
+  }
+  return configuredPublicUrl;
+}
+
+async function resolveWebAuthnContext(env, url) {
+  const origin = await resolveEffectiveOrigin(env, url, { allowSecondaryHttps: true });
+  const rpId = new URL(origin).hostname;
+  return { origin, rpId };
+}
+
 function generateWebhookSecret(length = 48) {
   const chars = 'ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789_-';
   const bytes = new Uint8Array(length);
@@ -1104,6 +1181,8 @@ const botDeps = {
     return getTransactionsForExport(env.DB, chatId, startTs, realSid);
   },
   getEffectiveOrigin: async (env, requestUrl) => {
+    const { configuredPublicUrl } = await getConfiguredPublicUrl(env);
+    if (configuredPublicUrl) return configuredPublicUrl;
     const allowedDomains = parseAllowedDomains(await getSetting(env.DB, 'allowed_domain'));
     const u = new URL(requestUrl);
     if (!allowedDomains.length) return u.origin;
@@ -1283,10 +1362,14 @@ export default {
         const botToken = await getTelegramBotToken(env);
         if (botToken) {
           const synced = await getSetting(env.DB, 'telegram_webhook_synced');
+          const { configuredPublicUrl } = await getConfiguredPublicUrl(env);
           const allowedDomain = allowedDomains[0] || '';
-          if (synced !== '1' && allowedDomain) {
+          const syncOrigin = configuredPublicUrl && configuredPublicUrl.startsWith('https://')
+            ? configuredPublicUrl
+            : (allowedDomain ? `https://${allowedDomain}` : '');
+          if (synced !== '1' && syncOrigin) {
             const whSecret = await getOrInitWebhookSecret(env);
-            ctx.waitUntil(syncTelegramWebhook(env, `https://${allowedDomain}`, whSecret).catch(() => {}));
+            ctx.waitUntil(syncTelegramWebhook(env, syncOrigin, whSecret).catch(() => {}));
           }
         }
       }
@@ -1428,7 +1511,7 @@ export default {
       }
       const challenge = generateChallenge(32);
       await saveWebAuthnChallenge(env.DB, { challenge, purpose: 'login', ttlSeconds: 300 });
-      const rpId = url.hostname;
+      const { rpId } = await resolveWebAuthnContext(env, url);
       const allowCredentials = passkeys.map((pk) => {
         let transports;
         try {
@@ -1465,11 +1548,12 @@ export default {
         if (!stored) {
           return json({ error: 'Passkey không tồn tại hoặc đã bị xóa.' }, 401);
         }
+        const { origin: expectedOrigin, rpId: expectedRpId } = await resolveWebAuthnContext(env, url);
         const { newSignCount } = await verifyAuthenticationResponse({
           response: body.response,
           expectedChallenge: challenge,
-          expectedOrigin: url.origin,
-          expectedRpId: url.hostname,
+          expectedOrigin,
+          expectedRpId,
           storedCredential: stored,
         });
         await touchAdminPasskey(env.DB, stored.id, newSignCount);
@@ -1753,7 +1837,8 @@ export default {
             ? (isTeleAdminAuth ? 'Web Dashboard (Tele Admin)' : 'Web Dashboard (Admin)')
             : (isGroupAuth ? `Web Dashboard · Nhóm ${auth.chat_title || auth.chat_id}` : 'Web Dashboard (Cá nhân)');
 
-          const created = await createPublicShareForScope(env.DB, env, url.origin, {
+          const shareOrigin = await resolveEffectiveOrigin(env, url);
+          const created = await createPublicShareForScope(env.DB, env, shareOrigin, {
             chatId: auth.chat_id,
             isAdmin,
             rawSourceIds,
@@ -2081,6 +2166,7 @@ export default {
           botToken,
           webhookSyncedRaw,
           allowedDomainRaw,
+          publicUrlRaw,
           botUsernameRaw,
           botNameRaw,
           telegramAdminUsers,
@@ -2096,6 +2182,7 @@ export default {
           getTelegramBotToken(env),
           getSetting(env.DB, 'telegram_webhook_synced'),
           getSetting(env.DB, 'allowed_domain'),
+          getSetting(env.DB, 'public_url'),
           getSetting(env.DB, 'telegram_bot_username'),
           getSetting(env.DB, 'telegram_bot_name'),
           getTelegramAdminUsers(env.DB),
@@ -2107,9 +2194,12 @@ export default {
           getScanPolicy(env.DB),
           getInternalWebhookBindings(env.DB, env),
         ]);
+        const dbPublicUrl = normalizePublicUrlSafe(publicUrlRaw);
+        const envPublicUrl = normalizePublicUrlSafe(env?.PUBLIC_URL || '');
+        const effectivePublicUrl = dbPublicUrl || envPublicUrl || url.origin;
         let webhookSynced = webhookSyncedRaw === '1';
         if (!webhookSynced && botToken) {
-          const syncRes = await syncTelegramWebhook(env, url.origin, webhookSecret);
+          const syncRes = await syncTelegramWebhook(env, effectivePublicUrl, webhookSecret);
           webhookSynced = syncRes.ok;
         }
         const allowedDomain = allowedDomainRaw || '';
@@ -2139,6 +2229,9 @@ export default {
           internal_webhook_bindings: formatInternalWebhookBindings(internalWebhookBindings),
           available_service_bindings: availableServiceBindings,
           allowed_domain: allowedDomain,
+          public_url: dbPublicUrl,
+          env_public_url: envPublicUrl,
+          effective_public_url: effectivePublicUrl,
           webhook_secret: webhookSecret,
           webhook_synced: webhookSynced,
           telegram_bot_token_configured: Boolean(botToken),
@@ -2254,8 +2347,9 @@ export default {
             await setSetting(env.DB, 'telegram_webhook_secret', await encryptSecret(webhookSecret, await getOrInitAuthSecret(env)));
           }
 
+          const { configuredPublicUrl } = await getConfiguredPublicUrl(env);
           const primaryDomain = parseAllowedDomains(effectiveDomain)[0] || '';
-          const targetOrigin = primaryDomain ? `${url.protocol}//${primaryDomain}` : url.origin;
+          const targetOrigin = configuredPublicUrl || (primaryDomain ? `${url.protocol}//${primaryDomain}` : url.origin);
           const syncRes = await syncTelegramWebhook(env, targetOrigin, webhookSecret);
           const menuCfg = await getTelegramMenuConfig(env.DB);
           await registerBotCommands(env, menuCfg).catch(() => {});
@@ -2444,11 +2538,31 @@ export default {
         }
       }
 
+      if (pathname === '/api/admin/public-url' && request.method === 'POST') {
+        if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình Public URL.' }, 403);
+        try {
+          const body = await readJsonBodyWithLimit(request, 4096);
+          const normalized = normalizePublicUrl(body?.public_url ?? '');
+          await setSetting(env.DB, 'public_url', normalized);
+          const envPublicUrl = normalizePublicUrlSafe(env?.PUBLIC_URL || '');
+          const effectivePublicUrl = normalized || envPublicUrl || url.origin;
+          return json({
+            ok: true,
+            public_url: normalized,
+            env_public_url: envPublicUrl,
+            effective_public_url: effectivePublicUrl,
+          });
+        } catch (err) {
+          return json({ error: err?.message || 'Public URL không hợp lệ.' }, 400);
+        }
+      }
+
       if (pathname === '/api/admin/webhook-secret/rotate' && request.method === 'POST') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền rotate secret.' }, 403);
         const newSecret = generateWebhookSecret(48);
         await setSetting(env.DB, 'telegram_webhook_secret', await encryptSecret(newSecret, await getOrInitAuthSecret(env)));
-        const syncRes = await syncTelegramWebhook(env, url.origin, newSecret);
+        const effectiveOrigin = await resolveEffectiveOrigin(env, url);
+        const syncRes = await syncTelegramWebhook(env, effectiveOrigin, newSecret);
         return json({
           ok: true,
           webhook_secret: newSecret,
@@ -2654,11 +2768,12 @@ export default {
         const existing = await listAdminPasskeys(env.DB);
         const challenge = generateChallenge(32);
         await saveWebAuthnChallenge(env.DB, { challenge, purpose: 'register', ttlSeconds: 300 });
+        const { rpId } = await resolveWebAuthnContext(env, url);
         return json({
           challenge,
           rp: {
             name: await getAppName(env.DB),
-            id: url.hostname,
+            id: rpId,
           },
           user: {
             id: 'Y2FrZS1hZG1pbg',
@@ -2692,16 +2807,17 @@ export default {
           if (!okChallenge) {
             return json({ error: 'Phiên đăng ký Passkey đã hết hạn. Vui lòng thử lại.' }, 400);
           }
+          const { origin: expectedOrigin, rpId: expectedRpId } = await resolveWebAuthnContext(env, url);
           const verified = await verifyRegistrationResponse({
             response: body.response,
             expectedChallenge: challenge,
-            expectedOrigin: url.origin,
-            expectedRpId: url.hostname,
+            expectedOrigin,
+            expectedRpId,
           });
           const created = await createAdminPasskey(env.DB, {
             id: verified.credentialId,
             name,
-            rpId: url.hostname,
+            rpId: expectedRpId,
             publicKeyJwk: verified.publicKeyJwk,
             algorithm: verified.algorithm,
             signCount: verified.signCount,

@@ -287,6 +287,7 @@ export async function startServer() {
     DB: createD1Shim(sqliteDb),
     AUTH_SECRET: process.env.AUTH_SECRET || '',
     ADMIN_PASSWORD: process.env.ADMIN_PASSWORD || '',
+    PUBLIC_URL: publicUrl,
   };
 
   const pendingTasks = new Set();

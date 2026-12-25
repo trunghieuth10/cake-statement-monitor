@@ -910,6 +910,26 @@ export function renderAppHtml(initialContext = {}) {
             </form>
           </div>
 
+          <!-- Public URL (HTTPS) -->
+          <div data-settings-group="general" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
+            <div>
+              <h2 class="text-base font-bold text-slate-900">Public URL (HTTPS)</h2>
+              <p class="text-xs text-slate-500 mt-1">URL công khai dùng cho Passkey, Link chia sẻ, Magic Link và Telegram Webhook khi chạy sau Cloudflare Tunnel / reverse proxy (không cần sửa biến môi trường <code>PUBLIC_URL</code>).</p>
+            </div>
+            <form id="public-url-form" class="space-y-3">
+              <div>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Public URL (ưu tiên hơn biến môi trường PUBLIC_URL)</label>
+                <input id="setting-public-url" type="text" placeholder="vd: https://cake.example.com" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-mono" />
+                <p id="public-url-effective-hint" class="text-[11px] text-slate-500 mt-1"></p>
+              </div>
+              <div class="flex flex-wrap gap-2">
+                <button type="submit" class="flex-1 min-w-[140px] py-2 px-4 rounded-xl bg-cake-600 hover:bg-cake-700 text-white text-sm font-semibold">Lưu Public URL</button>
+                <button type="button" id="btn-fill-current-public-url" class="px-3.5 py-2 rounded-xl border border-indigo-200 bg-indigo-50 text-xs font-semibold text-indigo-700 hover:bg-indigo-100">Dùng URL hiện tại</button>
+                <button type="button" id="btn-clear-public-url" class="px-3.5 py-2 rounded-xl border border-slate-200 text-xs font-medium text-slate-600 hover:bg-slate-50">Xóa</button>
+              </div>
+            </form>
+          </div>
+
           <!-- Giới hạn tên miền -->
           <div data-settings-group="general" class="bg-white border border-slate-200 rounded-2xl p-6 space-y-3">
             <div>
@@ -6448,6 +6468,22 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
       if (input) input.value = finalName;
     }
 
+    function renderPublicUrlHint(dbUrl, envUrl, effectiveUrl) {
+      const hintEl = document.getElementById('public-url-effective-hint');
+      if (!hintEl) return;
+      const eff = String(effectiveUrl || dbUrl || envUrl || (window.location && window.location.origin) || '').trim();
+      const sourceLabel = dbUrl ? 'từ cấu hình Web' : (envUrl ? 'từ biến môi trường' : 'tự nhận diện');
+      const browserOrigin = (window.location && window.location.origin) ? String(window.location.origin).trim() : '';
+      const mismatch = Boolean(browserOrigin && eff && browserOrigin !== eff);
+      if (mismatch) {
+        hintEl.className = 'text-[11px] text-amber-700 font-medium';
+        hintEl.textContent = '⚠️ Trình duyệt đang dùng ' + browserOrigin + ' nhưng máy chủ nhận ' + eff + ' (' + sourceLabel + ') — hãy bấm "Dùng URL hiện tại" rồi lưu để dùng Passkey!';
+      } else {
+        hintEl.className = 'text-[11px] text-slate-500';
+        hintEl.textContent = eff ? ('Đang áp dụng: ' + eff + ' (' + sourceLabel + ')') : '';
+      }
+    }
+
     async function loadAdminSettings() {
       const data = await api('/api/admin/settings');
       state.adminSettings = data;
@@ -6457,6 +6493,9 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
         cb.checked = allowedOpts.includes(Number(cb.value));
       });
       syncAdminDefaultPageSizeSelect(data.default_tx_page_size);
+      const pubUrlInput = document.getElementById('setting-public-url');
+      if (pubUrlInput) pubUrlInput.value = data.public_url || '';
+      renderPublicUrlHint(data.public_url, data.env_public_url, data.effective_public_url);
       const domainInput = document.getElementById('setting-allowed-domain');
       domainInput.value = data.allowed_domain || window.location.host;
       document.getElementById('setting-tele-admins').value = (data.telegram_admin_users || []).join(', ');
@@ -7280,6 +7319,41 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
       try {
         await api('/api/admin/domain', { method: 'POST', body: JSON.stringify({ allowed_domain: '' }) });
         toast('Đã tắt giới hạn tên miền.');
+      } catch (err) { toast(err.message, true); }
+    });
+
+    document.getElementById('public-url-form')?.addEventListener('submit', async (e) => {
+      e.preventDefault();
+      const inputEl = document.getElementById('setting-public-url');
+      try {
+        const res = await api('/api/admin/public-url', {
+          method: 'POST',
+          body: JSON.stringify({ public_url: inputEl ? inputEl.value.trim() : '' }),
+        });
+        if (inputEl) inputEl.value = res.public_url || '';
+        renderPublicUrlHint(res.public_url, res.env_public_url, res.effective_public_url);
+        toast(res.public_url ? 'Đã lưu Public URL: ' + res.public_url : 'Đã xóa Public URL trên web (tự dùng env/request URL).');
+      } catch (err) { toast(err.message, true); }
+    });
+
+    document.getElementById('btn-fill-current-public-url')?.addEventListener('click', () => {
+      const inputEl = document.getElementById('setting-public-url');
+      if (inputEl && window.location && window.location.origin) {
+        inputEl.value = window.location.origin;
+        inputEl.focus();
+      }
+    });
+
+    document.getElementById('btn-clear-public-url')?.addEventListener('click', async () => {
+      const inputEl = document.getElementById('setting-public-url');
+      try {
+        const res = await api('/api/admin/public-url', {
+          method: 'POST',
+          body: JSON.stringify({ public_url: '' }),
+        });
+        if (inputEl) inputEl.value = '';
+        renderPublicUrlHint(res.public_url, res.env_public_url, res.effective_public_url);
+        toast('Đã xóa Public URL trên web (tự dùng env/request URL).');
       } catch (err) { toast(err.message, true); }
     });
 

@@ -4360,4 +4360,255 @@ test('95) Phase 3 CPU: external static assets + ETag 304, /api/sources kèm quot
   assert.ok(srcJson.quota && typeof srcJson.quota === 'object', 'GET /api/sources phải trả kèm quota');
 });
 
+test('96) Cấu hình Public URL trên web: normalizePublicUrl, POST /api/admin/public-url, Passkey qua HTTP tunnel & thông báo lỗi origin rõ ràng', async () => {
+  const workerMod = await import('../src/index.js');
+  const { normalizePublicUrl } = workerMod;
+  const { signMagicToken } = await import('../src/telegram/auth.js');
+  const { verifyRegistrationResponse, verifyAuthenticationResponse, base64UrlEncode } = await import('../src/auth/webauthn.js');
+  const { renderAppHtml } = await import('../src/ui/page.js');
+
+  // normalizePublicUrl edge cases
+  assert.equal(normalizePublicUrl(''), '');
+  assert.equal(normalizePublicUrl('https://cake.digicshare.net/'), 'https://cake.digicshare.net');
+  assert.equal(normalizePublicUrl('https://cake.digicshare.net/some/path?x=1'), 'https://cake.digicshare.net');
+  assert.equal(normalizePublicUrl('cake.digicshare.net'), 'https://cake.digicshare.net');
+  assert.equal(normalizePublicUrl('http://localhost:8787/abc'), 'http://localhost:8787');
+  assert.throws(() => normalizePublicUrl('javascript:alert(1)'));
+  assert.throws(() => normalizePublicUrl('ftp://cake.digicshare.net'));
+  assert.throws(() => normalizePublicUrl('https://user:pass@cake.digicshare.net'));
+  assert.throws(() => normalizePublicUrl('https://bad host.com'));
+
+  // Origin mismatch error shows both browser & server origins
+  const b64u = (str) => base64UrlEncode(new TextEncoder().encode(str));
+  await assert.rejects(
+    () => verifyRegistrationResponse({
+      response: {
+        clientDataJSON: b64u(JSON.stringify({ type: 'webauthn.create', challenge: 'c1', origin: 'https://cake.digicshare.net' })),
+        attestationObject: b64u('x'),
+      },
+      expectedChallenge: 'c1',
+      expectedOrigin: 'http://cake.digicshare.net',
+      expectedRpId: 'cake.digicshare.net',
+    }),
+    /trình duyệt: https:\/\/cake\.digicshare\.net, máy chủ: http:\/\/cake\.digicshare\.net/
+  );
+  await assert.rejects(
+    () => verifyAuthenticationResponse({
+      response: {
+        clientDataJSON: b64u(JSON.stringify({ type: 'webauthn.get', challenge: 'c2', origin: 'https://cake.digicshare.net' })),
+        authenticatorData: b64u('x'),
+        signature: b64u('y'),
+      },
+      expectedChallenge: 'c2',
+      expectedOrigin: 'http://cake.digicshare.net',
+      expectedRpId: 'cake.digicshare.net',
+      storedCredential: { public_key_jwk: '{}', algorithm: -7, sign_count: 0 },
+    }),
+    /trình duyệt: https:\/\/cake\.digicshare\.net, máy chủ: http:\/\/cake\.digicshare\.net/
+  );
+
+  // Stateful fake DB for /api/admin/public-url and Passkey behind HTTP tunnel
+  const settingsMap = new Map();
+  const challenges = new Map();
+  const passkeys = [];
+  const testSecret = 'test-public-url-secret-123456';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const adminToken = await signMagicToken({ role: 'admin', chat_id: 'admin', jti: 'jti-pub-admin', exp: nowSec + 3600 }, testSecret);
+  const userToken = await signMagicToken({ role: 'chat', chat_id: '999', jti: 'jti-pub-user', exp: nowSec + 3600 }, testSecret);
+
+  const fakeEnv = {
+    AUTH_SECRET: testSecret,
+    PUBLIC_URL: 'https://env.example.com',
+    DB: {
+      prepare(sql) {
+        let args = [];
+        return {
+          bind(...a) { args = a; return this; },
+          async first() {
+            if (/FROM app_settings WHERE key = \?/i.test(sql)) {
+              const k = String(args[0]);
+              return settingsMap.has(k) ? { value: settingsMap.get(k) } : null;
+            }
+            if (/FROM user_sessions/i.test(sql)) {
+              const jti = String(args[0]);
+              if (jti === 'jti-pub-admin') {
+                return { jti, role: 'admin', chat_id: 'admin', auth_method: 'password', last_activity_at: nowSec, expires_at: nowSec + 3600, revoked: 0 };
+              }
+              if (jti === 'jti-pub-user') {
+                return { jti, role: 'chat', chat_id: '999', auth_method: 'magic_link', last_activity_at: nowSec, expires_at: nowSec + 3600, revoked: 0 };
+              }
+              return null;
+            }
+            if (/DELETE FROM webauthn_challenges/i.test(sql)) {
+              const ch = String(args[0]);
+              if (challenges.has(ch)) { challenges.delete(ch); return { challenge: ch }; }
+              return null;
+            }
+            if (/FROM admin_passkeys WHERE id = \?/i.test(sql)) {
+              return passkeys.find((p) => p.id === String(args[0])) || null;
+            }
+            if (/COUNT\(\*\)/i.test(sql)) return { cnt: 0 };
+            return null;
+          },
+          async all() {
+            if (/FROM admin_passkeys/i.test(sql)) return { results: [...passkeys] };
+            return { results: [] };
+          },
+          async run() {
+            if (/INSERT.*INTO app_settings/i.test(sql)) {
+              settingsMap.set(String(args[0]), String(args[1]));
+            } else if (/DELETE FROM app_settings WHERE key = \?/i.test(sql)) {
+              settingsMap.delete(String(args[0]));
+            } else if (/INSERT INTO webauthn_challenges/i.test(sql)) {
+              challenges.set(String(args[0]), String(args[1]));
+            } else if (/INSERT INTO admin_passkeys/i.test(sql)) {
+              passkeys.push({ id: String(args[0]), name: String(args[1]), rp_id: String(args[2]), public_key_jwk: String(args[3]), algorithm: Number(args[4]), sign_count: Number(args[5]) });
+            }
+            return { success: true };
+          },
+        };
+      },
+      async batch(stmts) {
+        return stmts.map(() => ({ results: [], success: true }));
+      },
+    },
+  };
+
+  // Non-admin rejected with 403
+  const forbiddenRes = await workerMod.default.fetch(
+    new Request('http://cake.digicshare.net/api/admin/public-url', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${userToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ public_url: 'https://cake.digicshare.net' }),
+    }),
+    fakeEnv,
+    { waitUntil() {} }
+  );
+  assert.equal(forbiddenRes.status, 403);
+
+  // Admin saves valid Public URL (overrides env.PUBLIC_URL)
+  const saveRes = await workerMod.default.fetch(
+    new Request('http://cake.digicshare.net/api/admin/public-url', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ public_url: 'https://cake.digicshare.net/' }),
+    }),
+    fakeEnv,
+    { waitUntil() {} }
+  );
+  assert.equal(saveRes.status, 200);
+  const saveJson = await saveRes.json();
+  assert.equal(saveJson.public_url, 'https://cake.digicshare.net');
+  assert.equal(saveJson.env_public_url, 'https://env.example.com');
+  assert.equal(saveJson.effective_public_url, 'https://cake.digicshare.net');
+
+  // Admin invalid Public URL returns 400
+  const badRes = await workerMod.default.fetch(
+    new Request('http://cake.digicshare.net/api/admin/public-url', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' },
+      body: JSON.stringify({ public_url: 'javascript:alert(1)' }),
+    }),
+    fakeEnv,
+    { waitUntil() {} }
+  );
+  assert.equal(badRes.status, 400);
+
+  // Passkey register options behind HTTP tunnel uses configured rpId
+  const regOptRes = await workerMod.default.fetch(
+    new Request('http://127.0.0.1:8787/api/admin/passkeys/register/options', {
+      method: 'POST',
+      headers: { Authorization: `Bearer ${adminToken}` },
+    }),
+    fakeEnv,
+    { waitUntil() {} }
+  );
+  assert.equal(regOptRes.status, 200);
+  const regOptJson = await regOptRes.json();
+  assert.equal(regOptJson.rp.id, 'cake.digicshare.net');
+
+  // Real ES256 keypair authentication succeeds over HTTP tunnel request when DB public_url is HTTPS
+  const keyPair = await crypto.subtle.generateKey({ name: 'ECDSA', namedCurve: 'P-256' }, true, ['sign', 'verify']);
+  const pubJwk = await crypto.subtle.exportKey('jwk', keyPair.publicKey);
+  passkeys.push({
+    id: 'cred-http-tunnel-1',
+    name: 'Test Android',
+    rp_id: 'cake.digicshare.net',
+    public_key_jwk: JSON.stringify(pubJwk),
+    algorithm: -7,
+    sign_count: 1,
+  });
+
+  const loginOptRes = await workerMod.default.fetch(
+    new Request('http://127.0.0.1:8787/api/auth/passkey/login/options', {
+      method: 'POST',
+      headers: { 'x-forwarded-for': '203.0.113.9' },
+    }),
+    fakeEnv,
+    { waitUntil() {} }
+  );
+  assert.equal(loginOptRes.status, 200);
+  const loginOptJson = await loginOptRes.json();
+  assert.equal(loginOptJson.rpId, 'cake.digicshare.net');
+
+  const clientDataBytes = new TextEncoder().encode(JSON.stringify({
+    type: 'webauthn.get',
+    challenge: loginOptJson.challenge,
+    origin: 'https://cake.digicshare.net',
+  }));
+  const rpHash = new Uint8Array(await crypto.subtle.digest('SHA-256', new TextEncoder().encode('cake.digicshare.net')));
+  const authData = new Uint8Array(37);
+  authData.set(rpHash, 0);
+  authData[32] = 0x05; // UP + UV
+  authData[36] = 2;
+  const clientDataHash = new Uint8Array(await crypto.subtle.digest('SHA-256', clientDataBytes));
+  const signedData = new Uint8Array(authData.length + clientDataHash.length);
+  signedData.set(authData, 0);
+  signedData.set(clientDataHash, authData.length);
+  const rawSig = new Uint8Array(await crypto.subtle.sign({ name: 'ECDSA', hash: 'SHA-256' }, keyPair.privateKey, signedData));
+  const r = rawSig.slice(0, 32);
+  const s = rawSig.slice(32, 64);
+  const derInt = (arr) => {
+    let i = 0;
+    while (i < arr.length - 1 && arr[i] === 0) i++;
+    const slice = arr.slice(i);
+    const pad = (slice[0] & 0x80) ? new Uint8Array([0, ...slice]) : slice;
+    return new Uint8Array([0x02, pad.length, ...pad]);
+  };
+  const rDer = derInt(r);
+  const sDer = derInt(s);
+  const derSig = new Uint8Array([0x30, rDer.length + sDer.length, ...rDer, ...sDer]);
+
+  const loginVerifyRes = await workerMod.default.fetch(
+    new Request('http://127.0.0.1:8787/api/auth/passkey/login/verify', {
+      method: 'POST',
+      headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify({
+        id: 'cred-http-tunnel-1',
+        challenge: loginOptJson.challenge,
+        response: {
+          clientDataJSON: base64UrlEncode(clientDataBytes),
+          authenticatorData: base64UrlEncode(authData),
+          signature: base64UrlEncode(derSig),
+        },
+      }),
+    }),
+    fakeEnv,
+    { waitUntil() {} }
+  );
+  assert.equal(loginVerifyRes.status, 200);
+  const loginVerifyJson = await loginVerifyRes.json();
+  assert.equal(loginVerifyJson.ok, true);
+  assert.ok(loginVerifyJson.token);
+
+  // UI checks
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'n96' });
+  assert.ok(html.includes('id="public-url-form"'));
+  assert.ok(html.includes('id="setting-public-url"'));
+  assert.ok(html.includes('id="btn-fill-current-public-url"'));
+  assert.ok(html.includes('id="btn-clear-public-url"'));
+  assert.ok(html.includes('id="public-url-effective-hint"'));
+});
+
+
 

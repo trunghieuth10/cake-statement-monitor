@@ -7,6 +7,7 @@ export const DEFAULT_USER_MIN_SCAN_INTERVAL = 10;
 let schemaReadyPromise = null;
 const HOT_SETTING_KEYS = new Set([
   'allowed_domain',
+  'public_url',
   'app_name',
   'tx_page_size_options',
   'default_tx_page_size',

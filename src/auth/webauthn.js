@@ -286,7 +286,7 @@ export async function verifyRegistrationResponse({
     throw new Error('Challenge đăng ký Passkey không khớp hoặc đã hết hạn.');
   }
   if (clientData.origin !== expectedOrigin) {
-    throw new Error(`Origin không khớp (${clientData.origin}).`);
+    throw new Error(`Origin không khớp (trình duyệt: ${clientData.origin}, máy chủ: ${expectedOrigin}). Hãy cấu hình Public URL trong Cài đặt → Chung.`);
   }
 
   const attestationBytes = base64UrlDecode(response.attestationObject);
@@ -374,7 +374,7 @@ export async function verifyAuthenticationResponse({
     throw new Error('Challenge đăng nhập Passkey không khớp hoặc đã hết hạn.');
   }
   if (clientData.origin !== expectedOrigin) {
-    throw new Error(`Origin không khớp (${clientData.origin}).`);
+    throw new Error(`Origin không khớp (trình duyệt: ${clientData.origin}, máy chủ: ${expectedOrigin}). Hãy cấu hình Public URL trong Cài đặt → Chung.`);
   }
 
   const authData = base64UrlDecode(response.authenticatorData);
