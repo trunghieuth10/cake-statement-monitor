@@ -2122,12 +2122,16 @@ export async function getSessionIdleTimeoutSec(db) {
 }
 
 export async function setSessionIdleTimeoutMinutes(db, minutes) {
-  const raw = Math.trunc(Number(minutes));
-  const normalized = !Number.isFinite(raw) || raw < 0
-    ? DEFAULT_SESSION_IDLE_TIMEOUT_MINUTES
-    : (raw === 0 ? 0 : Math.min(10080, Math.max(1, raw)));
-  await setSetting(db, SESSION_TIMEOUT_SETTING_KEY, String(normalized));
-  return normalized;
+  const isBlank = minutes === null || minutes === undefined || (typeof minutes === 'string' && minutes.trim() === '');
+  if (isBlank || typeof minutes === 'boolean' || typeof minutes === 'object') {
+    throw new Error('Thời gian chờ phiên phải là số nguyên từ 0 (không giới hạn) đến 10080 phút.');
+  }
+  const num = Number(minutes);
+  if (!Number.isFinite(num) || !Number.isInteger(num) || num < 0 || num > 10080) {
+    throw new Error('Thời gian chờ phiên phải là số nguyên từ 0 (không giới hạn) đến 10080 phút.');
+  }
+  await setSetting(db, SESSION_TIMEOUT_SETTING_KEY, String(num));
+  return num;
 }
 
 export async function getUserPasswordHash(db, chatId) {

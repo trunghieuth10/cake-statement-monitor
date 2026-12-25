@@ -2206,7 +2206,50 @@ export function renderAppHtml(initialContext = {}) {
       return job;
     }
 
+    const ALL_MODAL_IDS = [
+      'job-log-detail-modal',
+      'edit-source-modal',
+      'quota-modal',
+      'share-modal',
+      'share-announce-modal',
+      'tx-resend-modal',
+      'tx-edit-modal',
+      'tx-delete-modal',
+      'tx-dedupe-modal',
+      'my-account-modal',
+      'tx-import-modal',
+    ];
+
+    function closeAllModals() {
+      ALL_MODAL_IDS.forEach((id) => {
+        document.getElementById(id)?.classList.add('hidden');
+      });
+    }
+
+    function clearSensitiveUiState() {
+      state.transactions = [];
+      state.sources = [];
+      state.selectedTxIds = new Set();
+      state.analytics = null;
+      state.txTotal = 0;
+      state.txLoadingMore = false;
+      state.tabLoaded = {};
+      ['my-password-form', 'change-password-form'].forEach((id) => {
+        document.getElementById(id)?.reset();
+      });
+      ['backup-password', 'r2-secret-access-key', 'my-pw-current', 'my-pw-new', 'my-pw-confirm', 'pw-current', 'pw-new'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.value = '';
+      });
+      ['tx-tbody', 'tx-mobile-list', 'my-sessions-list', 'admin-sessions-tbody', 'share-list', 'admin-passkeys-list'].forEach((id) => {
+        const el = document.getElementById(id);
+        if (el) el.innerHTML = '';
+      });
+    }
+
     function showLoginView(errMsg) {
+      closeAllModals();
+      clearSensitiveUiState();
       document.getElementById('app-shell').classList.add('hidden');
       document.getElementById('login-view').classList.remove('hidden');
       state.jobDrawerOpen = false;
@@ -2386,7 +2429,10 @@ export function renderAppHtml(initialContext = {}) {
           keepalive: true,
         }).catch(() => {});
       }
-      if (idleTimer) clearTimeout(idleTimer);
+      if (idleTimer) {
+        clearTimeout(idleTimer);
+        idleTimer = null;
+      }
       TOKEN = '';
       ROLE = 'chat';
       AUTH_METHOD = '';

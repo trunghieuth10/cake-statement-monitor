@@ -1503,7 +1503,15 @@ export default {
       const mySessionDelMatch = pathname.match(/^\/api\/me\/sessions\/([^/]+)$/);
       if (mySessionDelMatch && request.method === 'DELETE') {
         if (isViewer) return json({ error: 'Chế độ chỉ xem không có quyền thu hồi phiên.' }, 403);
-        const targetJti = decodeURIComponent(mySessionDelMatch[1]);
+        let targetJti = '';
+        try {
+          targetJti = decodeURIComponent(mySessionDelMatch[1]).trim();
+        } catch {
+          return json({ error: 'Mã phiên không hợp lệ.' }, 400);
+        }
+        if (!targetJti || targetJti.length > 128) {
+          return json({ error: 'Mã phiên không hợp lệ.' }, 400);
+        }
         const mySessions = await listActiveSessionsForUser(env.DB, auth.chat_id, isAdmin);
         if (!mySessions.some((s) => s.jti === targetJti)) {
           return json({ error: 'Không tìm thấy phiên của bạn.' }, 404);
@@ -1522,20 +1530,48 @@ export default {
             return json({ error: 'Vui lòng nhập mật khẩu mới.' }, 400);
           }
 
+          const nowSec = Math.floor(Date.now() / 1000);
+          const actorKey = isAdmin ? 'admin' : String(auth.chat_id || 'unknown').replace(/[^a-zA-Z0-9._:-]/g, '').slice(0, 64);
+          const pwFailKey = `pw_change_fail_${actorKey}`;
+          const pwLockKey = `pw_change_lock_${actorKey}`;
+
+          const checkPwLock = async () => {
+            const lockedUntil = Number((await getSetting(env.DB, pwLockKey)) || 0);
+            if (lockedUntil > nowSec) {
+              const waitMin = Math.ceil((lockedUntil - nowSec) / 60);
+              return json({ error: `Nhập sai mật khẩu hiện tại quá nhiều lần. Vui lòng thử lại sau ${waitMin} phút.` }, 429);
+            }
+            return null;
+          };
+          const recordPwFailure = async () => {
+            const failCount = Number((await getSetting(env.DB, pwFailKey)) || 0) + 1;
+            await setSetting(env.DB, pwFailKey, String(failCount));
+            if (failCount >= 5) {
+              await setSetting(env.DB, pwLockKey, String(nowSec + 900));
+              await deleteSetting(env.DB, pwFailKey);
+              return json({ error: 'Nhập sai mật khẩu hiện tại 5 lần liên tiếp. Chức năng đổi mật khẩu bị tạm khóa 15 phút.' }, 429);
+            }
+            return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
+          };
+
           if (isAdmin) {
             const isTeleAdminSession = auth.auth_method === 'tele_admin';
             if (newPassword.length < 12 || newPassword.length > 128) {
               return json({ error: 'Mật khẩu mới của Admin phải có độ dài từ 12 đến 128 ký tự.' }, 400);
             }
             if (!isTeleAdminSession) {
+              const lockRes = await checkPwLock();
+              if (lockRes) return lockRes;
               if (!currentPassword) {
                 return json({ error: 'Vui lòng nhập mật khẩu hiện tại.' }, 400);
               }
               const { storedHash } = await getOrInitAdminPassword(env);
               const pwCheck = await verifyPassword(currentPassword, storedHash);
               if (!pwCheck.ok) {
-                return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
+                return await recordPwFailure();
               }
+              await deleteSetting(env.DB, pwFailKey);
+              await deleteSetting(env.DB, pwLockKey);
             }
             await setSetting(env.DB, 'admin_password', await hashPassword(newPassword));
             await setSetting(env.DB, 'admin_logged_in', '1');
@@ -1552,13 +1588,17 @@ export default {
           }
           const existingHash = await getUserPasswordHash(env.DB, auth.chat_id);
           if (existingHash) {
+            const lockRes = await checkPwLock();
+            if (lockRes) return lockRes;
             if (!currentPassword) {
               return json({ error: 'Vui lòng nhập mật khẩu hiện tại.' }, 400);
             }
             const pwCheck = await verifyPassword(currentPassword, existingHash);
             if (!pwCheck.ok) {
-              return json({ error: 'Mật khẩu hiện tại không đúng.' }, 401);
+              return await recordPwFailure();
             }
+            await deleteSetting(env.DB, pwFailKey);
+            await deleteSetting(env.DB, pwLockKey);
           }
           await setUserPasswordHash(env.DB, auth.chat_id, await hashPassword(newPassword));
           if (auth.jti) {
@@ -2528,11 +2568,11 @@ export default {
       if (pathname === '/api/admin/session-policy' && request.method === 'POST') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền cấu hình thời gian phiên.' }, 403);
         try {
-          const body = await request.json().catch(() => ({}));
+          const body = await request.json();
           const saved = await setSessionIdleTimeoutMinutes(env.DB, body?.session_idle_timeout_minutes);
           return json({ ok: true, session_idle_timeout_minutes: saved });
-        } catch {
-          return json({ error: 'Không thể lưu cấu hình thời gian phiên.' }, 400);
+        } catch (err) {
+          return json({ error: err?.message || 'Không thể lưu cấu hình thời gian phiên.' }, 400);
         }
       }
 
@@ -2566,7 +2606,15 @@ export default {
       const sessionDelMatch = pathname.match(/^\/api\/admin\/sessions\/([^/]+)$/);
       if (sessionDelMatch && request.method === 'DELETE') {
         if (!isAdmin) return json({ error: 'Chỉ Admin mới có quyền thu hồi phiên.' }, 403);
-        const targetJti = decodeURIComponent(sessionDelMatch[1]);
+        let targetJti = '';
+        try {
+          targetJti = decodeURIComponent(sessionDelMatch[1]).trim();
+        } catch {
+          return json({ error: 'Mã phiên không hợp lệ.' }, 400);
+        }
+        if (!targetJti || targetJti.length > 128) {
+          return json({ error: 'Mã phiên không hợp lệ.' }, 400);
+        }
         await revokeSession(env.DB, targetJti);
         return json({ ok: true, revoked_current: Boolean(auth.jti && targetJti === auth.jti) });
       }

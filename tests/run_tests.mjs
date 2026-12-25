@@ -3844,7 +3844,12 @@ test('90) Session idle timeout động (0 = không giới hạn), infinite scrol
   assert.equal(await getSessionIdleTimeoutMinutes(mockDb), 5);
   assert.equal(await getSessionIdleTimeoutSec(mockDb), 300);
 
-  assert.equal(await setSessionIdleTimeoutMinutes(mockDb, 99999), 10080);
+  await assert.rejects(() => setSessionIdleTimeoutMinutes(mockDb, 99999));
+  await assert.rejects(() => setSessionIdleTimeoutMinutes(mockDb, ''));
+  await assert.rejects(() => setSessionIdleTimeoutMinutes(mockDb, null));
+  await assert.rejects(() => setSessionIdleTimeoutMinutes(mockDb, false));
+  await assert.rejects(() => setSessionIdleTimeoutMinutes(mockDb, -1));
+  assert.equal(await setSessionIdleTimeoutMinutes(mockDb, 10080), 10080);
   assert.equal(await getSessionIdleTimeoutMinutes(mockDb), 10080);
 
   assert.equal(await setSessionIdleTimeoutMinutes(mockDb, 0), 0);
@@ -3878,4 +3883,107 @@ test('90) Session idle timeout động (0 = không giới hạn), infinite scrol
   assert.ok(html.includes('/api/me/sessions'));
   assert.ok(html.includes('/api/admin/session-policy'));
   assert.ok(html.includes('data-action="revoke-my-session"'));
+});
+
+test('91) Pentest: logout/timeout đóng sạch 11 modal & xóa dữ liệu nhạy cảm trên DOM; chặn URIError JTI & brute-force đổi mật khẩu', async () => {
+  const { renderAppHtml } = await import('../src/ui/page.js');
+  const { hashPassword } = await import('../src/auth/crypto.js');
+  const { signMagicToken } = await import('../src/telegram/auth.js');
+  const worker = (await import('../src/index.js')).default;
+
+  // 1) Verify UI closes all 11 modals and clears sensitive DOM state on showLoginView()
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'nonce91' });
+  const expectedModals = [
+    'job-log-detail-modal',
+    'edit-source-modal',
+    'quota-modal',
+    'share-modal',
+    'share-announce-modal',
+    'tx-resend-modal',
+    'tx-edit-modal',
+    'tx-delete-modal',
+    'tx-dedupe-modal',
+    'my-account-modal',
+    'tx-import-modal',
+  ];
+  assert.ok(html.includes('function closeAllModals()'));
+  assert.ok(html.includes('function clearSensitiveUiState()'));
+  for (const id of expectedModals) {
+    assert.ok(html.includes(`'${id}'`), `ALL_MODAL_IDS phải chứa ${id}`);
+  }
+  const showLoginIdx = html.indexOf('function showLoginView(');
+  const showLoginSlice = html.slice(showLoginIdx, showLoginIdx + 200);
+  assert.ok(showLoginSlice.includes('closeAllModals()'));
+  assert.ok(showLoginSlice.includes('clearSensitiveUiState()'));
+
+  // 2) Verify API hardening: malformed JTI -> 400 (not 500), invalid session policy -> 400, change-password rate-limit -> 429
+  const kv = new Map();
+  const realAdminHash = await hashPassword('CorrectAdminPass123!');
+  kv.set('admin_password', realAdminHash);
+  const secret = 'test-pentest-secret-key-91';
+  const nowSec = Math.floor(Date.now() / 1000);
+  const adminSession = {
+    jti: 'jti-admin-91',
+    role: 'admin',
+    chat_id: 'admin',
+    auth_method: 'password',
+    last_activity_at: nowSec,
+    expires_at: nowSec + 3600,
+    revoked_at: null,
+  };
+  const mockDb = {
+    prepare: (sql) => ({
+      bind: (...args) => ({
+        first: async () => {
+          if (sql.includes('FROM app_settings')) return kv.has(args[0]) ? { value: kv.get(args[0]) } : null;
+          if (sql.includes('FROM user_sessions')) return args[0] === adminSession.jti ? adminSession : null;
+          return null;
+        },
+        run: async () => {
+          if (sql.includes('INSERT INTO app_settings')) kv.set(args[0], args[1]);
+          else if (sql.includes('DELETE FROM app_settings')) kv.delete(args[0]);
+          return { meta: { changes: 1 } };
+        },
+        all: async () => ({ results: [] }),
+      }),
+      all: async () => ({ results: [] }),
+      first: async () => null,
+      run: async () => ({ meta: { changes: 1 } }),
+    }),
+    exec: async () => ({}),
+  };
+  const env = { DB: mockDb, AUTH_SECRET: secret };
+  const adminToken = await signMagicToken({ role: 'admin', chat_id: 'admin', jti: 'jti-admin-91', auth_method: 'password' }, secret, 3600);
+  const headers = { Authorization: `Bearer ${adminToken}`, 'Content-Type': 'application/json' };
+
+  const badMeDel = await worker.fetch(new Request('https://example.com/api/me/sessions/%E0%A4%A', { method: 'DELETE', headers }), env, { waitUntil: () => {} });
+  assert.equal(badMeDel.status, 400);
+
+  const badAdminDel = await worker.fetch(new Request('https://example.com/api/admin/sessions/%E0%A4%A', { method: 'DELETE', headers }), env, { waitUntil: () => {} });
+  assert.equal(badAdminDel.status, 400);
+
+  for (const badVal of ['', null, 'abc', -5, 99999, false]) {
+    const badPolicy = await worker.fetch(new Request('https://example.com/api/admin/session-policy', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ session_idle_timeout_minutes: badVal }),
+    }), env, { waitUntil: () => {} });
+    assert.equal(badPolicy.status, 400, `Phải từ chối giá trị không hợp lệ: ${JSON.stringify(badVal)}`);
+  }
+
+  // 5 consecutive wrong current_password attempts -> 429 lockout
+  for (let i = 0; i < 4; i++) {
+    const res = await worker.fetch(new Request('https://example.com/api/auth/change-password', {
+      method: 'POST',
+      headers,
+      body: JSON.stringify({ current_password: 'WrongPassword!', new_password: 'NewAdminPass456!' }),
+    }), env, { waitUntil: () => {} });
+    assert.equal(res.status, 401);
+  }
+  const lockedRes = await worker.fetch(new Request('https://example.com/api/auth/change-password', {
+    method: 'POST',
+    headers,
+    body: JSON.stringify({ current_password: 'WrongPassword!', new_password: 'NewAdminPass456!' }),
+  }), env, { waitUntil: () => {} });
+  assert.equal(lockedRes.status, 429);
 });
