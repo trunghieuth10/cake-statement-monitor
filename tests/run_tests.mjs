@@ -4613,5 +4613,27 @@ test('96) Cấu hình Public URL trên web: normalizePublicUrl, POST /api/admin/
   assert.ok(html.includes('id="public-url-effective-hint"'));
 });
 
+test('97) Bộ chọn nhiều người nhận Telegram (checkbox + tìm kiếm + chips) cho Gửi tin Bot & Thông báo sao kê', async () => {
+  const { renderAppHtml } = await import('../src/ui/page.js');
+  const html = renderAppHtml({ role: 'admin', cspNonce: 'n97' });
+
+  for (const prefix of ['tele-send', 'share-announce']) {
+    assert.ok(html.includes(`id="${prefix}-recipient-search"`), `Thiếu ô tìm kiếm ${prefix}`);
+    assert.ok(html.includes(`id="${prefix}-recipient-select-all"`), `Thiếu nút Chọn tất cả ${prefix}`);
+    assert.ok(html.includes(`id="${prefix}-recipient-clear"`), `Thiếu nút Bỏ chọn ${prefix}`);
+    assert.ok(html.includes(`id="${prefix}-recipient-count"`), `Thiếu badge đếm ${prefix}`);
+    assert.ok(html.includes(`id="${prefix}-recipient-list"`), `Thiếu danh sách checkbox ${prefix}`);
+    assert.ok(html.includes(`id="${prefix}-recipient-chips"`), `Thiếu thanh chip ${prefix}`);
+    assert.ok(html.includes(`id="${prefix}-chat-ids"`), `Thiếu ô nhập ID thủ công ${prefix}`);
+  }
+  assert.equal(html.includes('id="btn-tele-send-add-recipient"'), false, 'Không còn nút + Thêm cũ ở tele-send');
+  assert.equal(html.includes('id="btn-share-announce-add-target"'), false, 'Không còn nút + Thêm cũ ở share-announce');
+  assert.ok(html.includes('data-change-action="tg-pick-toggle"'));
+  assert.ok(html.includes('data-action="tg-pick-remove"'));
+  assert.ok(html.includes("bindTelegramRecipientPicker('tele-send')"));
+  assert.ok(html.includes("bindTelegramRecipientPicker('share-announce')"));
+});
+
+
 
 

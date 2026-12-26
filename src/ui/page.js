@@ -636,17 +636,20 @@ export function renderAppHtml(initialContext = {}) {
               <p class="text-xs text-slate-500 mt-1">Soạn và gửi thông báo trực tiếp từ Bot tới một hoặc nhiều tài khoản / nhóm chat Telegram.</p>
             </div>
             <form id="tele-send-form" class="space-y-3">
-              <div>
-                <label class="block text-xs font-semibold text-slate-700 mb-1">Chọn nhanh từ danh sách Bot Users / Nhóm</label>
-                <div class="flex gap-2">
-                  <select id="tele-send-recipient-pick" class="flex-1 min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
-                    <option value="">-- Chọn người dùng hoặc nhóm Telegram --</option>
-                  </select>
-                  <button type="button" id="btn-tele-send-add-recipient" class="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold shrink-0">+ Thêm</button>
+              <div class="space-y-2">
+                <div class="flex flex-wrap items-center justify-between gap-2">
+                  <label class="block text-xs font-semibold text-slate-700">Chọn người dùng / nhóm nhận tin <span id="tele-send-recipient-count" class="ml-1 font-normal text-indigo-700 tabular-nums">Đã chọn: 0</span></label>
+                  <div class="flex items-center gap-1.5">
+                    <button type="button" id="tele-send-recipient-select-all" class="px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold">Chọn tất cả</button>
+                    <button type="button" id="tele-send-recipient-clear" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-[11px] font-medium">Bỏ chọn</button>
+                  </div>
                 </div>
+                <input id="tele-send-recipient-search" type="text" placeholder="Tìm tên, @username hoặc Chat ID..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white" />
+                <div id="tele-send-recipient-list" class="max-h-40 overflow-y-auto space-y-1 rounded-xl border border-slate-200 bg-slate-50/60 p-1.5"></div>
+                <div id="tele-send-recipient-chips" class="flex flex-wrap gap-1.5"></div>
               </div>
               <div>
-                <label class="block text-xs font-semibold text-slate-700 mb-1">Telegram Chat ID người nhận / Nhóm <span class="font-normal text-slate-400">(cách nhau bởi dấu phẩy hoặc xuống dòng)</span></label>
+                <label class="block text-xs font-semibold text-slate-700 mb-1">Hoặc nhập thêm Chat ID thủ công <span class="font-normal text-slate-400">(tùy chọn, cách nhau dấu phẩy hoặc xuống dòng)</span></label>
                 <input id="tele-send-chat-ids" type="text" placeholder="VD: -1001234567890, 123456789" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3.5 py-2 text-sm font-mono" />
               </div>
               <div class="flex flex-wrap items-center gap-4">
@@ -1438,17 +1441,20 @@ export function renderAppHtml(initialContext = {}) {
       </div>
       <form id="share-announce-form" class="space-y-3">
         <input type="hidden" id="share-announce-share-id" value="" />
-        <div>
-          <label class="block text-xs font-semibold text-slate-700 mb-1">Chọn nhanh nhóm / người nhận Telegram</label>
-          <div class="flex gap-2">
-            <select id="share-announce-pick" class="flex-1 min-w-0 rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs text-slate-700">
-              <option value="">-- Chọn nhóm hoặc tài khoản Telegram --</option>
-            </select>
-            <button type="button" id="btn-share-announce-add-target" class="px-3 py-2 rounded-xl border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-xs font-semibold shrink-0">+ Thêm</button>
+        <div class="space-y-2">
+          <div class="flex flex-wrap items-center justify-between gap-2">
+            <label class="block text-xs font-semibold text-slate-700">Chọn nhóm / người nhận Telegram <span id="share-announce-recipient-count" class="ml-1 font-normal text-indigo-700 tabular-nums">Đã chọn: 0</span></label>
+            <div class="flex items-center gap-1.5">
+              <button type="button" id="share-announce-recipient-select-all" class="px-2 py-1 rounded-lg border border-indigo-200 bg-indigo-50 hover:bg-indigo-100 text-indigo-700 text-[11px] font-semibold">Chọn tất cả</button>
+              <button type="button" id="share-announce-recipient-clear" class="px-2 py-1 rounded-lg border border-slate-200 bg-white hover:bg-slate-50 text-slate-600 text-[11px] font-medium">Bỏ chọn</button>
+            </div>
           </div>
+          <input id="share-announce-recipient-search" type="text" placeholder="Tìm tên, @username hoặc Chat ID..." class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-1.5 text-xs focus:outline-none focus:ring-2 focus:ring-indigo-500 focus:bg-white" />
+          <div id="share-announce-recipient-list" class="max-h-36 overflow-y-auto space-y-1 rounded-xl border border-slate-200 bg-slate-50/60 p-1.5"></div>
+          <div id="share-announce-recipient-chips" class="flex flex-wrap gap-1.5"></div>
         </div>
         <div>
-          <label class="block text-xs font-semibold text-slate-700 mb-1">Telegram Chat ID nhận thông báo <span class="font-normal text-slate-400">(nhiều ID cách nhau dấu phẩy)</span></label>
+          <label class="block text-xs font-semibold text-slate-700 mb-1">Hoặc nhập thêm Chat ID thủ công <span class="font-normal text-slate-400">(tùy chọn, cách nhau dấu phẩy)</span></label>
           <input id="share-announce-chat-ids" type="text" placeholder="VD: -1001234567890" class="w-full rounded-xl border border-slate-200 bg-slate-50 px-3 py-2 text-xs font-mono" />
         </div>
         <div>
@@ -2346,6 +2352,8 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
         'share-links-list', 'admin-passkeys-list', 'sources-list', 'bot-users-list',
         'admin-logs-tbody', 'admin-logs-mobile-list', 'r2-backup-list',
         'resend-progress-log', 'job-list', 'job-log-detail-list',
+        'tele-send-recipient-list', 'tele-send-recipient-chips',
+        'share-announce-recipient-list', 'share-announce-recipient-chips',
       ].forEach((id) => {
         const el = document.getElementById(id);
         if (el) el.innerHTML = '';
@@ -2808,6 +2816,7 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
         }
       }
       state.sources = res.items || [];
+      if (ROLE === 'admin') renderTelegramRecipientPicker('tele-send');
       if (res.max_consecutive_scan_errors) state.maxConsecutiveScanErrors = Number(res.max_consecutive_scan_errors);
       document.getElementById('settings-fund-count').textContent = state.sources.length;
 
@@ -6841,7 +6850,10 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
         document.getElementById('setting-tele-admins').value = res.telegram_admin_users.join(', ');
       }
       renderBotUsersList();
-      populateTelegramRecipientSelect(document.getElementById('tele-send-recipient-pick'));
+      renderTelegramRecipientPicker('tele-send');
+      if (!document.getElementById('share-announce-modal')?.classList.contains('hidden')) {
+        renderTelegramRecipientPicker('share-announce');
+      }
     }
 
     function buildTelegramRecipientOptions() {
@@ -6855,7 +6867,12 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
         const icon = u.is_group ? '👥' : '👤';
         const name = u.chat_title || u.full_name || (u.username ? ('@' + u.username) : ('Chat ' + cid));
         const sub = (!u.is_group && u.username) ? (' @' + u.username) : '';
-        opts.push({ chat_id: cid, label: icon + ' ' + name + sub + ' (' + cid + ')' });
+        opts.push({
+          chat_id: cid,
+          label: icon + ' ' + name + sub + ' (' + cid + ')',
+          shortLabel: icon + ' ' + name + sub,
+          searchText: (name + ' ' + (u.username || '') + ' ' + cid).toLowerCase(),
+        });
       }
       for (const s of (state.sources || [])) {
         const rawIds = String(s.notify_chat_ids || s.chat_id || '').split(/[\\s,;]+/).map(x => x.trim()).filter(x => /^-?\\d+$/.test(x));
@@ -6863,31 +6880,126 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
           if (seen.has(cid)) continue;
           seen.add(cid);
           const icon = cid.startsWith('-') ? '👥' : '👤';
-          opts.push({ chat_id: cid, label: icon + ' Quỹ ' + (s.alias_name || ('#' + s.id)) + ' (' + cid + ')' });
+          const shortName = 'Quỹ ' + (s.alias_name || ('#' + s.id));
+          opts.push({
+            chat_id: cid,
+            label: icon + ' ' + shortName + ' (' + cid + ')',
+            shortLabel: icon + ' ' + shortName,
+            searchText: (shortName + ' ' + cid).toLowerCase(),
+          });
         }
       }
       if (CHAT_ID && /^-?\\d+$/.test(String(CHAT_ID)) && !seen.has(String(CHAT_ID))) {
         seen.add(String(CHAT_ID));
-        opts.push({ chat_id: String(CHAT_ID), label: '💬 Chat hiện tại (' + CHAT_ID + ')' });
+        opts.push({
+          chat_id: String(CHAT_ID),
+          label: '💬 Chat hiện tại (' + CHAT_ID + ')',
+          shortLabel: '💬 Chat hiện tại',
+          searchText: ('chat hien tai ' + CHAT_ID).toLowerCase(),
+        });
       }
       return opts;
     }
 
-    function populateTelegramRecipientSelect(selectEl) {
-      if (!selectEl) return;
-      const prev = selectEl.value;
-      const opts = buildTelegramRecipientOptions();
-      selectEl.innerHTML = '<option value="">-- Chọn nhóm hoặc tài khoản Telegram --</option>' +
-        opts.map(o => '<option value="' + esc(o.chat_id) + '">' + esc(o.label) + '</option>').join('');
-      if (prev) selectEl.value = prev;
+    function parseChatIdsListClient(val) {
+      return [...new Set(String(val || '').split(/[\\s,;]+/).map(x => x.trim()).filter(Boolean))];
     }
 
-    function appendChatIdToInput(inputEl, chatIdVal) {
+    function getRecipientPickerInputId(prefix) {
+      return prefix === 'share-announce' ? 'share-announce-chat-ids' : 'tele-send-chat-ids';
+    }
+
+    function renderTelegramRecipientPicker(prefix) {
+      const inputEl = document.getElementById(getRecipientPickerInputId(prefix));
+      const listEl = document.getElementById(prefix + '-recipient-list');
+      const chipsEl = document.getElementById(prefix + '-recipient-chips');
+      const countEl = document.getElementById(prefix + '-recipient-count');
+      const searchEl = document.getElementById(prefix + '-recipient-search');
+      if (!inputEl) return;
+
+      const selected = parseChatIdsListClient(inputEl.value);
+      const selectedSet = new Set(selected);
+      const opts = buildTelegramRecipientOptions();
+      const optMap = new Map(opts.map(o => [o.chat_id, o]));
+      const q = String(searchEl?.value || '').trim().toLowerCase();
+      const filtered = q ? opts.filter(o => o.searchText.includes(q)) : opts;
+
+      if (countEl) {
+        countEl.textContent = 'Đã chọn: ' + selected.length;
+      }
+
+      if (chipsEl) {
+        if (!selected.length) {
+          chipsEl.innerHTML = '<span class="text-[11px] text-slate-400">Chưa chọn người nhận nào.</span>';
+        } else {
+          chipsEl.innerHTML = selected.map(cid => {
+            const info = optMap.get(cid);
+            const label = info ? info.shortLabel : ('🆔 ' + cid);
+            return '<span class="inline-flex items-center gap-1 max-w-full rounded-full border border-indigo-200 bg-indigo-50 px-2.5 py-0.5 text-[11px] font-medium text-indigo-800">'
+              + '<span class="truncate">' + esc(label) + '</span>'
+              + '<button type="button" data-action="tg-pick-remove" data-prefix="' + esc(prefix) + '" data-chat-id="' + esc(cid) + '" class="text-indigo-500 hover:text-rose-600 font-bold leading-none ml-0.5" aria-label="Bỏ chọn">&times;</button>'
+              + '</span>';
+          }).join('');
+        }
+      }
+
+      if (listEl) {
+        if (!opts.length) {
+          listEl.innerHTML = '<p class="text-[11px] text-slate-400 px-2 py-2">Chưa có user/nhóm nào tương tác với bot. Bạn có thể nhập Chat ID thủ công bên dưới.</p>';
+        } else if (!filtered.length) {
+          listEl.innerHTML = '<p class="text-[11px] text-slate-400 px-2 py-2">Không tìm thấy người nhận phù hợp.</p>';
+        } else {
+          listEl.innerHTML = filtered.map(o => {
+            const checked = selectedSet.has(o.chat_id) ? ' checked' : '';
+            const rowCls = selectedSet.has(o.chat_id) ? 'bg-indigo-50/70 border-indigo-200' : 'bg-white border-transparent hover:bg-slate-50';
+            return '<label class="flex items-center gap-2 rounded-lg border px-2.5 py-1.5 text-xs cursor-pointer transition ' + rowCls + '">'
+              + '<input type="checkbox" data-change-action="tg-pick-toggle" data-prefix="' + esc(prefix) + '" data-chat-id="' + esc(o.chat_id) + '"' + checked + ' class="w-4 h-4 rounded border-slate-300 text-indigo-600 focus:ring-indigo-500 shrink-0" />'
+              + '<span class="min-w-0 flex-1 truncate text-slate-800 font-medium">' + esc(o.shortLabel) + '</span>'
+              + '<code class="text-[10px] text-slate-400 shrink-0">' + esc(o.chat_id) + '</code>'
+              + '</label>';
+          }).join('');
+        }
+      }
+    }
+
+    function toggleTelegramRecipientInPicker(prefix, chatIdVal, checked) {
+      const inputEl = document.getElementById(getRecipientPickerInputId(prefix));
       const cid = String(chatIdVal || '').trim();
       if (!inputEl || !cid) return;
-      const existing = String(inputEl.value || '').split(/[\\s,;]+/).map(x => x.trim()).filter(Boolean);
-      if (!existing.includes(cid)) existing.push(cid);
-      inputEl.value = existing.join(', ');
+      const list = parseChatIdsListClient(inputEl.value);
+      const next = checked
+        ? (list.includes(cid) ? list : [...list, cid])
+        : list.filter(x => x !== cid);
+      inputEl.value = next.join(', ');
+      renderTelegramRecipientPicker(prefix);
+    }
+
+    function bindTelegramRecipientPicker(prefix) {
+      const inputEl = document.getElementById(getRecipientPickerInputId(prefix));
+      const searchEl = document.getElementById(prefix + '-recipient-search');
+      const selectAllBtn = document.getElementById(prefix + '-recipient-select-all');
+      const clearBtn = document.getElementById(prefix + '-recipient-clear');
+
+      searchEl?.addEventListener('input', () => renderTelegramRecipientPicker(prefix));
+      inputEl?.addEventListener('input', () => renderTelegramRecipientPicker(prefix));
+      selectAllBtn?.addEventListener('click', () => {
+        if (!inputEl) return;
+        const opts = buildTelegramRecipientOptions();
+        const q = String(searchEl?.value || '').trim().toLowerCase();
+        const filtered = q ? opts.filter(o => o.searchText.includes(q)) : opts;
+        const merged = parseChatIdsListClient(inputEl.value);
+        for (const o of filtered) {
+          if (!merged.includes(o.chat_id)) merged.push(o.chat_id);
+        }
+        inputEl.value = merged.join(', ');
+        renderTelegramRecipientPicker(prefix);
+      });
+      clearBtn?.addEventListener('click', () => {
+        if (!inputEl) return;
+        inputEl.value = '';
+        renderTelegramRecipientPicker(prefix);
+      });
+      renderTelegramRecipientPicker(prefix);
     }
 
     function buildFormalShareAnnouncementClient(item, aliasUrl) {
@@ -6927,9 +7039,6 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
       document.getElementById('share-announce-url-preview').textContent = aliasUrl;
       document.getElementById('share-announce-text').value = buildFormalShareAnnouncementClient(item, aliasUrl);
 
-      const pickEl = document.getElementById('share-announce-pick');
-      populateTelegramRecipientSelect(pickEl);
-
       // Gợi ý sẵn Chat ID từ quỹ thuộc phạm vi chia sẻ (hoặc chat hiện tại)
       const shareSrcIds = String(item.source_ids || '').split(',').map(x => x.trim()).filter(x => x && x !== 'all');
       const matchedSources = shareSrcIds.length
@@ -6946,6 +7055,9 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
         suggested.push(String(CHAT_ID));
       }
       document.getElementById('share-announce-chat-ids').value = suggested.join(', ');
+      const searchEl = document.getElementById('share-announce-recipient-search');
+      if (searchEl) searchEl.value = '';
+      renderTelegramRecipientPicker('share-announce');
       document.getElementById('share-announce-modal').classList.remove('hidden');
     };
 
@@ -6955,11 +7067,6 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
     });
     document.getElementById('btn-close-share-announce')?.addEventListener('click', () => {
       document.getElementById('share-announce-modal').classList.add('hidden');
-    });
-    document.getElementById('btn-share-announce-add-target')?.addEventListener('click', () => {
-      const sel = document.getElementById('share-announce-pick');
-      if (!sel || !sel.value) return;
-      appendChatIdToInput(document.getElementById('share-announce-chat-ids'), sel.value);
     });
     document.getElementById('btn-copy-share-announce')?.addEventListener('click', async () => {
       const rawHtml = document.getElementById('share-announce-text').value || '';
@@ -6973,7 +7080,7 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
       const chatIds = document.getElementById('share-announce-chat-ids').value.trim();
       const text = document.getElementById('share-announce-text').value.trim();
       if (!shareId) return;
-      if (!chatIds) { toast('Vui lòng chọn hoặc nhập ít nhất 1 Telegram Chat ID.', true); return; }
+      if (!chatIds) { toast('Vui lòng tick chọn hoặc nhập ít nhất 1 Telegram Chat ID.', true); return; }
       const btn = document.getElementById('btn-send-share-announce');
       const prevText = btn.textContent;
       btn.disabled = true;
@@ -6994,11 +7101,8 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
     });
 
     // Gửi tin nhắn trực tiếp từ Telegram Bot (Tab Telegram Bot)
-    document.getElementById('btn-tele-send-add-recipient')?.addEventListener('click', () => {
-      const sel = document.getElementById('tele-send-recipient-pick');
-      if (!sel || !sel.value) return;
-      appendChatIdToInput(document.getElementById('tele-send-chat-ids'), sel.value);
-    });
+    bindTelegramRecipientPicker('tele-send');
+    bindTelegramRecipientPicker('share-announce');
     document.getElementById('tele-send-text')?.addEventListener('input', (e) => {
       const counter = document.getElementById('tele-send-char-count');
       if (counter) counter.textContent = String((e.target.value || '').length) + ' / 4096';
@@ -7488,6 +7592,9 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
         }
         return;
       }
+      if (act === 'tg-pick-remove') {
+        return toggleTelegramRecipientInPicker(btn.getAttribute('data-prefix') || '', btn.getAttribute('data-chat-id') || '', false);
+      }
     });
     document.addEventListener('change', (e) => {
       const el = e.target && e.target.closest ? e.target.closest('[data-change-action]') : null;
@@ -7496,6 +7603,7 @@ export const APP_CLIENT_JS = `    const INITIAL_CONTEXT = window.__CAKE_INIT__ |
       if (act === 'tx-select') return window.toggleTxSelect && window.toggleTxSelect(Number(el.getAttribute('data-id') || el.value || 0), Boolean(el.checked));
       if (act === 'quick-item-toggle') return window.toggleQuickItem && window.toggleQuickItem(Number(el.getAttribute('data-idx') || 0), Boolean(el.checked));
       if (act === 'bot-command-toggle') return window.toggleBotCommand && window.toggleBotCommand(el.getAttribute('data-cmd') || '', Boolean(el.checked));
+      if (act === 'tg-pick-toggle') return toggleTelegramRecipientInPicker(el.getAttribute('data-prefix') || '', el.getAttribute('data-chat-id') || el.value || '', Boolean(el.checked));
     });`;
 
 const APP_CSS_TAG = fnv1aHex(APP_CSS);
